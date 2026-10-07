@@ -251,7 +251,7 @@ public class UploadForm : Form
 
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = @"C:\bin\ffsend.exe";
-            psi.Arguments = "upload -c -y \"" + targetFileToUpload + "\"";
+            psi.Arguments = "upload -f -d 10 -e 2d -c -y \"" + targetFileToUpload + "\"";
             psi.UseShellExecute = false;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;

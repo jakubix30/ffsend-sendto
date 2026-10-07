@@ -3,7 +3,7 @@ title ffsend - Wysylanie pliku...
 
 if "%~1"=="" goto no_file
 
-"C:\bin\ffsend.exe" upload -c -y %*
+"C:\bin\ffsend.exe" upload -f -d 10 -e 2d -c -y %*
 if errorlevel 1 goto upload_error
 goto end
 
