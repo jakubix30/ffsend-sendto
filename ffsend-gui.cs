@@ -1,9 +1,11 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -49,7 +51,7 @@ public class UploadForm : Form
         this.MaximizeBox = false;
         this.MinimizeBox = false;
         this.StartPosition = FormStartPosition.CenterScreen;
-        this.ClientSize = new Size(430, 160);
+        this.ClientSize = new Size(460, 160);
         this.Font = new Font("Segoe UI", 9F);
         this.BackColor = Color.FromArgb(248, 249, 250);
 
@@ -70,7 +72,7 @@ public class UploadForm : Form
 
         lblTitle = new Label();
         lblTitle.Location = new Point(62, 14);
-        lblTitle.Size = new Size(350, 22);
+        lblTitle.Size = new Size(382, 22);
         lblTitle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
         lblTitle.AutoEllipsis = true;
 
@@ -98,27 +100,31 @@ public class UploadForm : Form
 
         lblStatus = new Label();
         lblStatus.Location = new Point(62, 38);
-        lblStatus.Size = new Size(350, 20);
+        lblStatus.Size = new Size(382, 20);
         lblStatus.ForeColor = Color.FromArgb(100, 100, 100);
         lblStatus.Text = "Przygotowywanie...";
+        lblStatus.AutoEllipsis = true;
         this.Controls.Add(lblStatus);
 
         progressBar = new ProgressBar();
         progressBar.Location = new Point(16, 70);
-        progressBar.Size = new Size(398, 22);
+        progressBar.Size = new Size(428, 22);
+        progressBar.Minimum = 0;
+        progressBar.Maximum = 100;
+        progressBar.Value = 0;
         progressBar.Style = ProgressBarStyle.Marquee;
         progressBar.MarqueeAnimationSpeed = 30;
         this.Controls.Add(progressBar);
 
         txtLink = new TextBox();
         txtLink.Location = new Point(16, 70);
-        txtLink.Size = new Size(398, 23);
+        txtLink.Size = new Size(428, 23);
         txtLink.ReadOnly = true;
         txtLink.Visible = false;
         this.Controls.Add(txtLink);
 
         btnClose = new Button();
-        btnClose.Location = new Point(324, 112);
+        btnClose.Location = new Point(354, 112);
         btnClose.Size = new Size(90, 32);
         btnClose.Text = "Anuluj";
         btnClose.UseVisualStyleBackColor = true;
@@ -168,14 +174,13 @@ public class UploadForm : Form
     private void DoUpload()
     {
         string stdout = "";
-        string stderr = "";
+        string stderrCombined = "";
         int exitCode = -1;
         string tempZipPath = null;
 
         try
         {
             string targetFileToUpload;
-
             bool needZip = (fileArgs.Length > 1) || (fileArgs.Length == 1 && Directory.Exists(fileArgs[0]));
 
             if (needZip)
@@ -228,7 +233,7 @@ public class UploadForm : Form
                     this.BeginInvoke((Action)(() =>
                     {
                         lblTitle.Text = zipName;
-                        lblStatus.Text = "Szyfrowanie i wysyłanie na Send...";
+                        lblStatus.Text = "Rozpoczynanie wysyłania...";
                     }));
                 }
             }
@@ -239,7 +244,7 @@ public class UploadForm : Form
                 {
                     this.BeginInvoke((Action)(() =>
                     {
-                        lblStatus.Text = "Szyfrowanie i wysyłanie na Send...";
+                        lblStatus.Text = "Rozpoczynanie wysyłania...";
                     }));
                 }
             }
@@ -257,24 +262,57 @@ public class UploadForm : Form
             uploadProcess.StartInfo = psi;
             uploadProcess.Start();
 
-            StringBuilder sbOut = new StringBuilder();
             StringBuilder sbErr = new StringBuilder();
 
-            uploadProcess.OutputDataReceived += (s, ev) => { if (ev.Data != null) sbOut.AppendLine(ev.Data); };
-            uploadProcess.ErrorDataReceived += (s, ev) => { if (ev.Data != null) sbErr.AppendLine(ev.Data); };
+            // Background reader for real-time stderr progress updates
+            Thread errThread = new Thread(() =>
+            {
+                try
+                {
+                    using (StreamReader reader = uploadProcess.StandardError)
+                    {
+                        StringBuilder lineBuf = new StringBuilder();
+                        int c;
+                        while ((c = reader.Read()) != -1)
+                        {
+                            if (c == '\r' || c == '\n')
+                            {
+                                if (lineBuf.Length > 0)
+                                {
+                                    string line = lineBuf.ToString();
+                                    lineBuf.Length = 0;
+                                    sbErr.AppendLine(line);
+                                    ParseAndReportProgress(line);
+                                }
+                            }
+                            else
+                            {
+                                lineBuf.Append((char)c);
+                            }
+                        }
+                        if (lineBuf.Length > 0)
+                        {
+                            string line = lineBuf.ToString();
+                            sbErr.AppendLine(line);
+                            ParseAndReportProgress(line);
+                        }
+                    }
+                }
+                catch { }
+            });
+            errThread.IsBackground = true;
+            errThread.Start();
 
-            uploadProcess.BeginOutputReadLine();
-            uploadProcess.BeginErrorReadLine();
-
+            stdout = uploadProcess.StandardOutput.ReadToEnd();
             uploadProcess.WaitForExit();
+            errThread.Join(2000);
 
-            stdout = sbOut.ToString();
-            stderr = sbErr.ToString();
+            stderrCombined = sbErr.ToString();
             exitCode = uploadProcess.ExitCode;
         }
         catch (Exception ex)
         {
-            stderr = ex.Message;
+            stderrCombined = ex.Message;
             exitCode = -99;
         }
         finally
@@ -289,9 +327,52 @@ public class UploadForm : Form
         {
             try
             {
-                this.BeginInvoke((Action)(() => OnUploadCompleted(exitCode, stdout, stderr)));
+                this.BeginInvoke((Action)(() => OnUploadCompleted(exitCode, stdout, stderrCombined)));
             }
             catch { }
+        }
+    }
+
+    private void ParseAndReportProgress(string line)
+    {
+        // Example: Encrypt & Upload 583.85 KB / 5.00 MB [==>----------------] 11.40 % 1.37 MB/s 3s
+        Match m = Regex.Match(line, @"Encrypt & Upload\s+(?<up>[^/]+?)\s*/\s*(?<total>[^\[]+?)\s*\[.*?\]\s*(?<pct>[\d\.]+)\s*%(?:\s+(?<speed>[0-9\.]+\s+[A-Za-z/]+))?(?:\s+(?<eta>[0-9]+[a-z]+))?");
+        if (m.Success)
+        {
+            string up = m.Groups["up"].Value.Trim();
+            string total = m.Groups["total"].Value.Trim();
+            string pctStr = m.Groups["pct"].Value.Trim();
+            string speed = m.Groups["speed"].Value.Trim();
+            string eta = m.Groups["eta"].Value.Trim();
+
+            double pct;
+            if (double.TryParse(pctStr, NumberStyles.Any, CultureInfo.InvariantCulture, out pct))
+            {
+                int intPct = (int)Math.Min(100, Math.Max(0, Math.Round(pct)));
+
+                string statusText = string.Format("{0} / {1} ({2}%)", up, total, intPct);
+                if (!string.IsNullOrEmpty(speed))
+                {
+                    statusText += " • " + speed;
+                }
+                if (!string.IsNullOrEmpty(eta))
+                {
+                    statusText += " • ok. " + eta;
+                }
+
+                if (!this.IsDisposed)
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        if (progressBar.Style != ProgressBarStyle.Blocks)
+                        {
+                            progressBar.Style = ProgressBarStyle.Blocks;
+                        }
+                        progressBar.Value = intPct;
+                        lblStatus.Text = statusText;
+                    }));
+                }
+            }
         }
     }
 
@@ -328,6 +409,8 @@ public class UploadForm : Form
 
             lblStatus.Text = "✓ Gotowe! Link skopiowany do schowka.";
             lblStatus.ForeColor = Color.FromArgb(0, 140, 60);
+            progressBar.Style = ProgressBarStyle.Blocks;
+            progressBar.Value = 100;
             progressBar.Visible = false;
             txtLink.Visible = true;
             btnClose.Text = "Zamknij";
