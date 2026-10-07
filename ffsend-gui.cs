@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -79,11 +80,19 @@ public class UploadForm : Form
         }
         else if (fileArgs.Length == 1)
         {
-            lblTitle.Text = Path.GetFileName(fileArgs[0]);
+            if (Directory.Exists(fileArgs[0]))
+            {
+                lblTitle.Text = Path.GetFileName(fileArgs[0].TrimEnd('\\', '/')) + ".zip";
+            }
+            else
+            {
+                lblTitle.Text = Path.GetFileName(fileArgs[0]);
+            }
         }
         else
         {
-            lblTitle.Text = string.Format("Wybrano {0} plików (archiwum)", fileArgs.Length);
+            string firstBase = Path.GetFileNameWithoutExtension(fileArgs[0]);
+            lblTitle.Text = string.Format("{0}_paczka.zip", firstBase);
         }
         this.Controls.Add(lblTitle);
 
@@ -91,7 +100,7 @@ public class UploadForm : Form
         lblStatus.Location = new Point(62, 38);
         lblStatus.Size = new Size(350, 20);
         lblStatus.ForeColor = Color.FromArgb(100, 100, 100);
-        lblStatus.Text = "Szyfrowanie i wysyłanie na Send...";
+        lblStatus.Text = "Przygotowywanie...";
         this.Controls.Add(lblStatus);
 
         progressBar = new ProgressBar();
@@ -142,23 +151,102 @@ public class UploadForm : Form
         t.Start();
     }
 
+    private static void AddFolderToZip(ZipArchive archive, string folderPath, string relativePath)
+    {
+        DirectoryInfo di = new DirectoryInfo(folderPath);
+        foreach (FileInfo file in di.GetFiles())
+        {
+            string entryName = Path.Combine(relativePath, file.Name).Replace('\\', '/');
+            archive.CreateEntryFromFile(file.FullName, entryName, CompressionLevel.NoCompression);
+        }
+        foreach (DirectoryInfo subDir in di.GetDirectories())
+        {
+            AddFolderToZip(archive, subDir.FullName, Path.Combine(relativePath, subDir.Name));
+        }
+    }
+
     private void DoUpload()
     {
         string stdout = "";
         string stderr = "";
         int exitCode = -1;
+        string tempZipPath = null;
 
         try
         {
+            string targetFileToUpload;
+
+            bool needZip = (fileArgs.Length > 1) || (fileArgs.Length == 1 && Directory.Exists(fileArgs[0]));
+
+            if (needZip)
+            {
+                if (!this.IsDisposed)
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        lblStatus.Text = "Tworzenie paczki ZIP (bez kompresji)...";
+                    }));
+                }
+
+                string zipName;
+                if (fileArgs.Length == 1)
+                {
+                    zipName = Path.GetFileName(fileArgs[0].TrimEnd('\\', '/')) + ".zip";
+                }
+                else
+                {
+                    string firstBase = Path.GetFileNameWithoutExtension(fileArgs[0]);
+                    zipName = string.Format("{0}_paczka.zip", firstBase);
+                }
+
+                tempZipPath = Path.Combine(Path.GetTempPath(), zipName);
+                if (File.Exists(tempZipPath))
+                {
+                    try { File.Delete(tempZipPath); } catch { }
+                }
+
+                using (ZipArchive archive = ZipFile.Open(tempZipPath, ZipArchiveMode.Create))
+                {
+                    foreach (string item in fileArgs)
+                    {
+                        if (File.Exists(item))
+                        {
+                            archive.CreateEntryFromFile(item, Path.GetFileName(item), CompressionLevel.NoCompression);
+                        }
+                        else if (Directory.Exists(item))
+                        {
+                            string dirName = Path.GetFileName(item.TrimEnd('\\', '/'));
+                            AddFolderToZip(archive, item, dirName);
+                        }
+                    }
+                }
+
+                targetFileToUpload = tempZipPath;
+
+                if (!this.IsDisposed)
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        lblTitle.Text = zipName;
+                        lblStatus.Text = "Szyfrowanie i wysyłanie na Send...";
+                    }));
+                }
+            }
+            else
+            {
+                targetFileToUpload = fileArgs[0];
+                if (!this.IsDisposed)
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        lblStatus.Text = "Szyfrowanie i wysyłanie na Send...";
+                    }));
+                }
+            }
+
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = @"C:\bin\ffsend.exe";
-
-            StringBuilder sbArgs = new StringBuilder("upload -c -y");
-            foreach (string arg in fileArgs)
-            {
-                sbArgs.Append(" \"").Append(arg).Append("\"");
-            }
-            psi.Arguments = sbArgs.ToString();
+            psi.Arguments = "upload -c -y \"" + targetFileToUpload + "\"";
             psi.UseShellExecute = false;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
@@ -188,6 +276,13 @@ public class UploadForm : Form
         {
             stderr = ex.Message;
             exitCode = -99;
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(tempZipPath) && File.Exists(tempZipPath))
+            {
+                try { File.Delete(tempZipPath); } catch { }
+            }
         }
 
         if (!this.IsDisposed)
