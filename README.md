@@ -9,14 +9,24 @@ Right-click any file or folder $\rightarrow$ **Send to** $\rightarrow$ **Send (f
 ## ✨ Features
 
 * 🖱️ **Seamless Context Menu Integration**: Send files straight from Windows Explorer via the native *Send to* (*Wyślij do*) menu.
+* ⚡ **Pre-Compression Connection & Ping Check**:
+  * Probes candidate Send instances concurrently *before* touching your files or starting ZIP compression.
+  * Measures real-time latency (ping in ms) for each instance and automatically picks the fastest responsive server.
+  * Stops immediately if there is no internet connection, saving you time and avoiding useless local compression.
+* 🛡️ **Multi-Instance Redundancy & Automatic Fallback**:
+  * Curated list of high-uptime instances (sourced from [timvisee/send-instances](https://github.com/timvisee/send-instances)), including `send.turingpoint.de`, `send.codespace.cz`, `upload.nolog.cz`, `send.hostnetwork.xyz`, `drop.chapril.org`, and `send.vis.ee`.
+  * If the primary instance fails during upload, it automatically fails over to the next fastest backup instance seamlessly.
+* 📝 **Customizable Server List (`instances.txt`)**:
+  * Put an `instances.txt` file in `C:\bin\` or in the application directory to prioritize your own private or favorite Send servers.
 * 📦 **Automatic ZIP Packaging**: Selecting multiple files or directories automatically bundles them into a standard `.zip` archive using Store mode (`NoCompression` / zero CPU overhead) instead of `ffsend`'s default `.tar`, so any recipient on Windows, macOS, or mobile can open it natively.
 * 📊 **Real-Time Progress & Speed**: Live determinate progress bar displaying:
   * Transferred vs Total size (e.g. `14.2 MB / 45.0 MB (31%)`)
   * Real-time upload speed (e.g. `• 2.85 MB/s`)
   * Estimated time remaining (e.g. `• ok. 11s`)
+  * Active server name and ping latency.
 * 📋 **Automatic Clipboard Copy**: Generated share URLs are instantly copied to your Windows clipboard (`Ctrl + V`).
-* ⏱️ **Preconfigured Limits**: Uploads default to **10 downloads** and **2 days (48h)** expiry.
-* 🪟 **Native Mini-GUI**: Clean, lightweight Windows dialog (~13 KB binary) with zero console flashing and an embedded icon. Auto-closes after 1.5 seconds on success or instantly on `Esc`/`Enter`.
+* ⏱️ **Preconfigured Dynamic Limits**: Uploads default to **10 downloads** and **2 days (48h)** expiry, dynamically clamped to each server's specific limit so uploads never get rejected.
+* 🪟 **Native Mini-GUI**: Clean, lightweight Windows dialog (~15 KB binary) with zero console flashing and an embedded icon. Auto-closes after 1.5 seconds on success or instantly on `Esc`/`Enter`.
 * 🪶 **Zero External Dependencies**: Pure C# WinForms application compiled with the built-in Microsoft .NET Framework compiler (`csc.exe`). No heavy runtimes or package managers required.
 
 ---
@@ -37,7 +47,7 @@ Run the included `build.bat` script or execute:
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:"ffsend.ico" /out:"C:\bin\ffsend-gui.exe" /r:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll ffsend-gui.cs
 ```
 
-This compiles a standalone `ffsend-gui.exe` (with the application icon embedded directly into the binary).
+This compiles a standalone `ffsend-gui.exe` (with the application icon embedded directly into the binary) and copies `instances.txt` to `C:\bin\instances.txt`.
 
 ### 2. Add to the Windows "Send to" Menu
 1. Press `Win + R`, type `shell:sendto`, and press `Enter`.
@@ -66,24 +76,31 @@ $shortcut.Save()
 1. Select one or multiple files / folders in Windows Explorer.
 2. Right-click $\rightarrow$ **Send to** $\rightarrow$ **Send (ffsend)**.
    *(On Windows 11, click "Show more options" or press `Shift + F10` if using the modern context menu)*.
-3. The mini-window will show the live upload progress.
+3. The app will:
+   * Ping and benchmark available Send instances in parallel.
+   * Pick the lowest-latency server.
+   * Bundle files into `.zip` (if multiple files/folders selected).
+   * Stream the upload with live progress, speed, and ETA.
+   * Automatically retry on a backup server if the primary fails.
 4. Once completed, the window confirms success and the link is already in your clipboard — just press **`Ctrl + V`** to paste and share!
 
 ---
 
-## ⚙️ Configuration & Customization
+## 🌐 Customizing Servers (`instances.txt`)
 
-The upload parameters can be customized directly in `ffsend-gui.cs` under the `DoUpload` method:
+You can edit `C:\bin\instances.txt` (or place `instances.txt` next to the executable) to customize the server pool:
 
-```csharp
-psi.Arguments = "upload -f -d 10 -e 2d -c -y \"" + targetFileToUpload + "\"";
+```text
+# Custom or community Send servers (one per line)
+https://send.turingpoint.de
+https://send.codespace.cz
+https://upload.nolog.cz
+https://send.hostnetwork.xyz
+https://drop.chapril.org
+https://send.vis.ee
 ```
 
-* `-d <COUNT>`: Download limit (e.g. `-d 5`, `-d 10`, `-d 20`).
-* `-e <TIME>`: Expiry duration (e.g. `-e 1h`, `-e 24h`, `-e 2d`, `-e 3d`).
-* `-p <PASS>`: Add password protection if desired.
-
-After modifying, simply run `build.bat` to recompile.
+All servers listed in this file will be probed for latency and availability at the start of each upload.
 
 ---
 
@@ -91,7 +108,8 @@ After modifying, simply run `build.bat` to recompile.
 
 ```
 ffsend-sendto/
-├── ffsend-gui.cs        # Main C# source code with GUI & progress parser
+├── ffsend-gui.cs        # Main C# source code with GUI, ping benchmark & fallback
+├── instances.txt        # Configurable list of Send instances
 ├── ffsend.ico           # Windows icon asset embedded during compilation
 ├── ffsend.png           # Raw 64x64 PNG icon source
 ├── build.bat            # Automated build script using csc.exe

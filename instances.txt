@@ -1,0 +1,11 @@
+# List of Send instances (mirrored from https://github.com/timvisee/send-instances)
+# The application tests connection and pings all instances concurrently before compression,
+# then selects the fastest responsive instance (lowest ping) and automatically falls back
+# to backup instances if an upload fails.
+
+https://send.turingpoint.de
+https://send.codespace.cz
+https://upload.nolog.cz
+https://send.hostnetwork.xyz
+https://drop.chapril.org
+https://send.vis.ee
