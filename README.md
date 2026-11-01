@@ -1,6 +1,6 @@
 # ffsend-sendto
 
-A lightweight, zero-dependency Windows **"Send to" Context Menu** companion and mini-GUI for [ffsend](https://github.com/timvisee/ffsend) (Firefox Send / Send service client).
+A standalone, zero-dependency Windows **"Send to" Context Menu** companion and mini-GUI for [ffsend](https://github.com/timvisee/ffsend) (Firefox Send / Send service client).
 
 Right-click any file or folder $\rightarrow$ **Send to** $\rightarrow$ **Send (ffsend)** $\rightarrow$ get a secure download link copied straight to your clipboard!
 
@@ -9,24 +9,26 @@ Right-click any file or folder $\rightarrow$ **Send to** $\rightarrow$ **Send (f
 ## ✨ Features
 
 * 🖱️ **Seamless Context Menu Integration**: Send files straight from Windows Explorer via the native *Send to* (*Wyślij do*) menu.
-* ⚡ **Pre-Compression Connection & Ping Check**:
-  * Probes candidate Send instances concurrently *before* touching your files or starting ZIP compression.
-  * Measures real-time latency (ping in ms) for each instance and automatically picks the fastest responsive server.
-  * Stops immediately if there is no internet connection, saving you time and avoiding useless local compression.
-* 🛡️ **Multi-Instance Redundancy & Automatic Fallback**:
-  * Curated list of high-uptime instances (sourced from [timvisee/send-instances](https://github.com/timvisee/send-instances)), including `send.turingpoint.de`, `send.codespace.cz`, `upload.nolog.cz`, `send.hostnetwork.xyz`, `drop.chapril.org`, and `send.vis.ee`.
-  * If the primary instance fails during upload, it automatically fails over to the next fastest backup instance seamlessly.
-* 📝 **Customizable Server List (`instances.txt`)**:
-  * Put an `instances.txt` file in `C:\bin\` or in the application directory to prioritize your own private or favorite Send servers.
-* 📦 **Automatic ZIP Packaging**: Selecting multiple files or directories automatically bundles them into a standard `.zip` archive using Store mode (`NoCompression` / zero CPU overhead) instead of `ffsend`'s default `.tar`, so any recipient on Windows, macOS, or mobile can open it natively.
+* 📦 **Self-Contained Standalone Executable**: No configuration files or text files needed. Runs as a clean, single `.exe`.
+* 🌐 **Dynamic GitHub Discovery & Live Uptime Tracking**:
+  * Automatically checks the community directory at [timvisee/send-instances](https://github.com/timvisee/send-instances).
+  * Queries live Uptime stats via [tdulcet/send-instances-status](https://github.com/tdulcet/send-instances-status) API.
+  * Discards unstable/degraded instances (e.g. uptime < 80% or marked red).
+* ⚡ **Pre-Compression Connection, Proximity & Ping Check**:
+  * Calculates uncompressed folder/file size before touching files or compressing.
+  * Filters out instances whose `MAX_FILE_SIZE` cannot hold the files.
+  * Concurrently measures latency (ping in ms) to find the geographically closest and fastest responding European server (e.g., Czechia 🇨🇿, Germany 🇩🇪, Netherlands 🇳🇱).
+* 🛡️ **Automatic Fallback to Backup Instances**:
+  * If the primary selected instance fails or disconnects during upload, the application seamlessly fails over to the next fastest reliable backup server.
+* 📦 **Automatic ZIP Packaging (Store Mode)**: Selecting multiple files or directories bundles them into a standard `.zip` archive using `NoCompression` (Store mode / zero CPU load) instead of `ffsend`'s default `.tar`, so any recipient on Windows, macOS, or mobile can open it natively.
 * 📊 **Real-Time Progress & Speed**: Live determinate progress bar displaying:
   * Transferred vs Total size (e.g. `14.2 MB / 45.0 MB (31%)`)
   * Real-time upload speed (e.g. `• 2.85 MB/s`)
   * Estimated time remaining (e.g. `• ok. 11s`)
-  * Active server name and ping latency.
+  * Active server name, country, and ping latency.
 * 📋 **Automatic Clipboard Copy**: Generated share URLs are instantly copied to your Windows clipboard (`Ctrl + V`).
 * ⏱️ **Preconfigured Dynamic Limits**: Uploads default to **10 downloads** and **2 days (48h)** expiry, dynamically clamped to each server's specific limit so uploads never get rejected.
-* 🪟 **Native Mini-GUI**: Clean, lightweight Windows dialog (~15 KB binary) with zero console flashing and an embedded icon. Auto-closes after 1.5 seconds on success or instantly on `Esc`/`Enter`.
+* 🪟 **Native Mini-GUI**: Clean, lightweight Windows dialog (~29 KB binary) with zero console flashing and an embedded icon. Auto-closes after 1.5 seconds on success or instantly on `Esc`/`Enter`.
 * 🪶 **Zero External Dependencies**: Pure C# WinForms application compiled with the built-in Microsoft .NET Framework compiler (`csc.exe`). No heavy runtimes or package managers required.
 
 ---
@@ -47,7 +49,7 @@ Run the included `build.bat` script or execute:
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:"ffsend.ico" /out:"C:\bin\ffsend-gui.exe" /r:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll ffsend-gui.cs
 ```
 
-This compiles a standalone `ffsend-gui.exe` (with the application icon embedded directly into the binary) and copies `instances.txt` to `C:\bin\instances.txt`.
+This compiles a standalone `ffsend-gui.exe` (with the application icon embedded directly into the binary).
 
 ### 2. Add to the Windows "Send to" Menu
 1. Press `Win + R`, type `shell:sendto`, and press `Enter`.
@@ -77,8 +79,10 @@ $shortcut.Save()
 2. Right-click $\rightarrow$ **Send to** $\rightarrow$ **Send (ffsend)**.
    *(On Windows 11, click "Show more options" or press `Shift + F10` if using the modern context menu)*.
 3. The app will:
-   * Ping and benchmark available Send instances in parallel.
-   * Pick the lowest-latency server.
+   * Discover and evaluate instances from GitHub `send-instances`.
+   * Check live uptime and filter out degraded servers.
+   * Verify file size compatibility.
+   * Pick the closest, lowest-latency European server.
    * Bundle files into `.zip` (if multiple files/folders selected).
    * Stream the upload with live progress, speed, and ETA.
    * Automatically retry on a backup server if the primary fails.
@@ -86,30 +90,11 @@ $shortcut.Save()
 
 ---
 
-## 🌐 Customizing Servers (`instances.txt`)
-
-You can edit `C:\bin\instances.txt` (or place `instances.txt` next to the executable) to customize the server pool:
-
-```text
-# Custom or community Send servers (one per line)
-https://send.turingpoint.de
-https://send.codespace.cz
-https://upload.nolog.cz
-https://send.hostnetwork.xyz
-https://drop.chapril.org
-https://send.vis.ee
-```
-
-All servers listed in this file will be probed for latency and availability at the start of each upload.
-
----
-
 ## 📂 Project Structure
 
 ```
 ffsend-sendto/
-├── ffsend-gui.cs        # Main C# source code with GUI, ping benchmark & fallback
-├── instances.txt        # Configurable list of Send instances
+├── ffsend-gui.cs        # Main C# source code with GUI, ping benchmark & GitHub status
 ├── ffsend.ico           # Windows icon asset embedded during compilation
 ├── ffsend.png           # Raw 64x64 PNG icon source
 ├── build.bat            # Automated build script using csc.exe

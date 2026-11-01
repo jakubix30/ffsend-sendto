@@ -30,16 +30,27 @@ static class Program
     }
 }
 
-public class SendServer
+public class SendInstance
 {
     public string Url { get; set; }
-    public string HostName { get; set; }
+    public string Host { get; set; }
+    public string Country { get; set; }
+    public string Slug { get; set; }
+    public double Uptime { get; set; }
     public long PingMs { get; set; }
     public bool IsAlive { get; set; }
     public int MaxDownloads { get; set; }
     public long MaxExpireSec { get; set; }
     public long MaxFileSize { get; set; }
-    public string ErrorMessage { get; set; }
+
+    public SendInstance()
+    {
+        Uptime = 99.0;
+        PingMs = 9999;
+        MaxDownloads = 10;
+        MaxExpireSec = 172800; // 2 days
+        MaxFileSize = 2684354560L; // 2.5 GB
+    }
 }
 
 public class UploadForm : Form
@@ -54,18 +65,16 @@ public class UploadForm : Form
     private Process uploadProcess;
     private string[] fileArgs;
     private string shareUrl = "";
-    private bool isFinished = false;
     private volatile bool isCancelled = false;
 
-    // Curated high-availability instances (mirrored from timvisee/send-instances)
-    private static readonly string[] DefaultInstances = new string[]
+    // High-availability default instances closest to Poland (Czechia, Germany, Netherlands)
+    private static readonly SendInstance[] BuiltInInstances = new SendInstance[]
     {
-        "https://send.turingpoint.de",
-        "https://send.codespace.cz",
-        "https://upload.nolog.cz",
-        "https://send.hostnetwork.xyz",
-        "https://drop.chapril.org",
-        "https://send.vis.ee"
+        new SendInstance { Url = "https://send.turingpoint.de", Host = "send.turingpoint.de", Country = "Germany 🇩🇪", Slug = "send-turingpoint-de", Uptime = 99.24 },
+        new SendInstance { Url = "https://send.codespace.cz", Host = "send.codespace.cz", Country = "Czechia 🇨🇿", Slug = "send-codespace-cz", Uptime = 99.42 },
+        new SendInstance { Url = "https://upload.nolog.cz", Host = "upload.nolog.cz", Country = "Czechia 🇨🇿", Slug = "upload-nolog-cz", Uptime = 99.93 },
+        new SendInstance { Url = "https://drop.chapril.org", Host = "drop.chapril.org", Country = "Germany 🇩🇪", Slug = "drop-chapril-org", Uptime = 99.49 },
+        new SendInstance { Url = "https://send.vis.ee", Host = "send.vis.ee", Country = "Netherlands 🇳🇱", Slug = "send-vis-ee", Uptime = 99.75 }
     };
 
     public UploadForm(string[] args)
@@ -81,7 +90,7 @@ public class UploadForm : Form
         this.MaximizeBox = false;
         this.MinimizeBox = false;
         this.StartPosition = FormStartPosition.CenterScreen;
-        this.ClientSize = new Size(480, 165);
+        this.ClientSize = new Size(500, 165);
         this.Font = new Font("Segoe UI", 9F);
         this.BackColor = Color.FromArgb(248, 249, 250);
 
@@ -102,7 +111,7 @@ public class UploadForm : Form
 
         lblTitle = new Label();
         lblTitle.Location = new Point(62, 14);
-        lblTitle.Size = new Size(402, 22);
+        lblTitle.Size = new Size(422, 22);
         lblTitle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
         lblTitle.AutoEllipsis = true;
 
@@ -130,15 +139,15 @@ public class UploadForm : Form
 
         lblStatus = new Label();
         lblStatus.Location = new Point(62, 38);
-        lblStatus.Size = new Size(402, 20);
+        lblStatus.Size = new Size(422, 20);
         lblStatus.ForeColor = Color.FromArgb(100, 100, 100);
-        lblStatus.Text = "Sprawdzanie połączenia...";
+        lblStatus.Text = "Wyszukiwanie serwerów Send...";
         lblStatus.AutoEllipsis = true;
         this.Controls.Add(lblStatus);
 
         progressBar = new ProgressBar();
         progressBar.Location = new Point(16, 70);
-        progressBar.Size = new Size(448, 22);
+        progressBar.Size = new Size(468, 22);
         progressBar.Minimum = 0;
         progressBar.Maximum = 100;
         progressBar.Value = 0;
@@ -148,13 +157,13 @@ public class UploadForm : Form
 
         txtLink = new TextBox();
         txtLink.Location = new Point(16, 70);
-        txtLink.Size = new Size(448, 23);
+        txtLink.Size = new Size(468, 23);
         txtLink.ReadOnly = true;
         txtLink.Visible = false;
         this.Controls.Add(txtLink);
 
         btnClose = new Button();
-        btnClose.Location = new Point(374, 114);
+        btnClose.Location = new Point(394, 114);
         btnClose.Size = new Size(90, 32);
         btnClose.Text = "Anuluj";
         btnClose.UseVisualStyleBackColor = true;
@@ -187,156 +196,21 @@ public class UploadForm : Form
         t.Start();
     }
 
-    private List<string> LoadCandidateUrls()
+    private static string FormatBytes(long bytes)
     {
-        List<string> list = new List<string>();
-        string[] searchPaths = new string[]
+        if (bytes >= 1024L * 1024L * 1024L)
         {
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "instances.txt"),
-            @"C:\bin\instances.txt"
-        };
-
-        foreach (string p in searchPaths)
-        {
-            if (File.Exists(p))
-            {
-                try
-                {
-                    string[] lines = File.ReadAllLines(p);
-                    foreach (string line in lines)
-                    {
-                        string trimmed = line.Trim();
-                        if (!string.IsNullOrEmpty(trimmed) && !trimmed.StartsWith("#"))
-                        {
-                            if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                                !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                            {
-                                trimmed = "https://" + trimmed;
-                            }
-                            trimmed = trimmed.TrimEnd('/');
-                            if (!list.Contains(trimmed))
-                            {
-                                list.Add(trimmed);
-                            }
-                        }
-                    }
-                }
-                catch { }
-                break;
-            }
+            return string.Format("{0:0.##} GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
         }
-
-        // Fallback / supplement with default instances
-        foreach (string def in DefaultInstances)
+        if (bytes >= 1024L * 1024L)
         {
-            string clean = def.TrimEnd('/');
-            if (!list.Contains(clean))
-            {
-                list.Add(clean);
-            }
+            return string.Format("{0:0.##} MB", (double)bytes / (1024.0 * 1024.0));
         }
-
-        return list;
-    }
-
-    private List<SendServer> ProbeAllServers(List<string> urls, int timeoutMs)
-    {
-        try
+        if (bytes >= 1024L)
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls;
-            ServicePointManager.DefaultConnectionLimit = 20;
+            return string.Format("{0:0.##} KB", (double)bytes / 1024.0);
         }
-        catch { }
-
-        List<SendServer> results = new List<SendServer>();
-        CountdownEvent cde = new CountdownEvent(urls.Count);
-
-        foreach (string rawUrl in urls)
-        {
-            string url = rawUrl;
-            ThreadPool.QueueUserWorkItem(state =>
-            {
-                SendServer server = new SendServer();
-                server.Url = url;
-                try
-                {
-                    server.HostName = new Uri(url).Host;
-                }
-                catch
-                {
-                    server.HostName = url;
-                }
-                server.MaxDownloads = 10;
-                server.MaxExpireSec = 172800;
-                server.MaxFileSize = 2684354560L;
-
-                Stopwatch sw = Stopwatch.StartNew();
-                try
-                {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url + "/config");
-                    req.Method = "GET";
-                    req.Timeout = timeoutMs;
-                    req.ReadWriteTimeout = timeoutMs;
-                    req.UserAgent = "ffsend-gui";
-
-                    using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
-                    {
-                        sw.Stop();
-                        server.PingMs = sw.ElapsedMilliseconds;
-
-                        if (res.StatusCode == HttpStatusCode.OK)
-                        {
-                            using (StreamReader sr = new StreamReader(res.GetResponseStream()))
-                            {
-                                string json = sr.ReadToEnd();
-                                Match mDown = Regex.Match(json, @"""MAX_DOWNLOADS""\s*:\s*(\d+)");
-                                if (mDown.Success) server.MaxDownloads = int.Parse(mDown.Groups[1].Value);
-
-                                Match mExp = Regex.Match(json, @"""MAX_EXPIRE_SECONDS""\s*:\s*(\d+)");
-                                if (mExp.Success) server.MaxExpireSec = long.Parse(mExp.Groups[1].Value);
-
-                                Match mSize = Regex.Match(json, @"""MAX_FILE_SIZE""\s*:\s*(\d+)");
-                                if (mSize.Success) server.MaxFileSize = long.Parse(mSize.Groups[1].Value);
-
-                                server.IsAlive = true;
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    sw.Stop();
-                    server.PingMs = sw.ElapsedMilliseconds;
-                    server.IsAlive = false;
-                    server.ErrorMessage = ex.Message;
-                }
-                finally
-                {
-                    lock (results)
-                    {
-                        results.Add(server);
-                    }
-                    cde.Signal();
-                }
-            });
-        }
-
-        cde.Wait(timeoutMs + 500);
-        return results;
-    }
-
-    private static void AddFolderToZip(ZipArchive archive, string folderPath, string relativePath)
-    {
-        DirectoryInfo di = new DirectoryInfo(folderPath);
-        foreach (FileInfo file in di.GetFiles())
-        {
-            string entryName = Path.Combine(relativePath, file.Name).Replace('\\', '/');
-            archive.CreateEntryFromFile(file.FullName, entryName, CompressionLevel.NoCompression);
-        }
-        foreach (DirectoryInfo subDir in di.GetDirectories())
-        {
-            AddFolderToZip(archive, subDir.FullName, Path.Combine(relativePath, subDir.Name));
-        }
+        return bytes + " B";
     }
 
     private long CalculateTotalInputSize()
@@ -365,64 +239,263 @@ public class UploadForm : Form
         return total;
     }
 
-    private static string FormatBytes(long bytes)
+    private List<SendInstance> DiscoverInstances()
     {
-        if (bytes >= 1024L * 1024L * 1024L)
+        List<SendInstance> list = new List<SendInstance>();
+        HashSet<string> seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Add built-in proven instances first
+        foreach (var inst in BuiltInInstances)
         {
-            return string.Format("{0:0.##} GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+            if (seenUrls.Add(inst.Url))
+            {
+                list.Add(new SendInstance
+                {
+                    Url = inst.Url,
+                    Host = inst.Host,
+                    Country = inst.Country,
+                    Slug = inst.Slug,
+                    Uptime = inst.Uptime
+                });
+            }
         }
-        if (bytes >= 1024L * 1024L)
+
+        // Attempt live discovery from GitHub timvisee/send-instances (1.5s timeout)
+        try
         {
-            return string.Format("{0:0.##} MB", (double)bytes / (1024.0 * 1024.0));
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://raw.githubusercontent.com/timvisee/send-instances/master/README.md");
+            req.Method = "GET";
+            req.Timeout = 1500;
+            req.ReadWriteTimeout = 1500;
+            req.UserAgent = "ffsend-gui";
+
+            using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+            {
+                string md = sr.ReadToEnd();
+                string pattern = @"<img[^>]+>\s*(?<url>https?://[^\s\|]+)\s*\|[^\|]+\|[^\|]+\|[^\|]+\|[^\|]*\|\s*(?<country>[^\|]+)\|.*?api%2F(?<slug>[^%]+)%2Fuptime\.json";
+                MatchCollection matches = Regex.Matches(md, pattern);
+
+                foreach (Match m in matches)
+                {
+                    string url = m.Groups["url"].Value.Trim().TrimEnd('/');
+                    string country = m.Groups["country"].Value.Trim();
+                    string slug = m.Groups["slug"].Value.Trim();
+
+                    if (seenUrls.Add(url))
+                    {
+                        string host = url;
+                        try { host = new Uri(url).Host; } catch { }
+
+                        list.Add(new SendInstance
+                        {
+                            Url = url,
+                            Host = host,
+                            Country = country,
+                            Slug = slug
+                        });
+                    }
+                }
+            }
         }
-        if (bytes >= 1024L)
+        catch { }
+
+        return list;
+    }
+
+    private List<SendInstance> EvaluateInstances(List<SendInstance> candidates, long totalInputSize)
+    {
+        try
         {
-            return string.Format("{0:0.##} KB", (double)bytes / 1024.0);
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls;
+            ServicePointManager.DefaultConnectionLimit = 30;
         }
-        return bytes + " B";
+        catch { }
+
+        CountdownEvent cde = new CountdownEvent(candidates.Count * 2);
+
+        foreach (var candidate in candidates)
+        {
+            var item = candidate;
+
+            // 1. Probe /config and measure ping
+            ThreadPool.QueueUserWorkItem(s =>
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(item.Url + "/config");
+                    req.Method = "GET";
+                    req.Timeout = 2000;
+                    req.ReadWriteTimeout = 2000;
+                    req.UserAgent = "ffsend-gui";
+
+                    using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+                    {
+                        sw.Stop();
+                        item.PingMs = sw.ElapsedMilliseconds;
+
+                        if (res.StatusCode == HttpStatusCode.OK)
+                        {
+                            using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+                            {
+                                string json = sr.ReadToEnd();
+                                Match mDown = Regex.Match(json, @"""MAX_DOWNLOADS""\s*:\s*(\d+)");
+                                if (mDown.Success) item.MaxDownloads = int.Parse(mDown.Groups[1].Value);
+
+                                Match mExp = Regex.Match(json, @"""MAX_EXPIRE_SECONDS""\s*:\s*(\d+)");
+                                if (mExp.Success) item.MaxExpireSec = long.Parse(mExp.Groups[1].Value);
+
+                                Match mSize = Regex.Match(json, @"""MAX_FILE_SIZE""\s*:\s*(\d+)");
+                                if (mSize.Success) item.MaxFileSize = long.Parse(mSize.Groups[1].Value);
+
+                                item.IsAlive = true;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    sw.Stop();
+                    item.PingMs = sw.ElapsedMilliseconds;
+                }
+                finally
+                {
+                    cde.Signal();
+                }
+            });
+
+            // 2. Fetch live Uptime from GitHub status API
+            ThreadPool.QueueUserWorkItem(s =>
+            {
+                try
+                {
+                    string uptimeUrl = "https://raw.githubusercontent.com/tdulcet/send-instances-status/HEAD/api/" + item.Slug + "/uptime.json";
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(uptimeUrl);
+                    req.Method = "GET";
+                    req.Timeout = 1800;
+                    req.ReadWriteTimeout = 1800;
+                    req.UserAgent = "ffsend-gui";
+
+                    using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+                    {
+                        string json = sr.ReadToEnd();
+                        Match mVal = Regex.Match(json, @"""message""\s*:\s*""([\d\.]+)%""");
+                        if (mVal.Success)
+                        {
+                            double up;
+                            if (double.TryParse(mVal.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out up))
+                            {
+                                item.Uptime = up;
+                            }
+                        }
+
+                        Match mCol = Regex.Match(json, @"""color""\s*:\s*""([^""]+)""");
+                        if (mCol.Success && mCol.Groups[1].Value == "red")
+                        {
+                            item.Uptime = 30.0; // Penalty for red/degraded status
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    cde.Signal();
+                }
+            });
+        }
+
+        cde.Wait(2200);
+
+        List<SendInstance> eligible = new List<SendInstance>();
+        foreach (var c in candidates)
+        {
+            // Must be responsive, uptime >= 80%, and able to hold the uncompressed file size
+            if (c.IsAlive && c.Uptime >= 80.0)
+            {
+                if (totalInputSize <= 0 || c.MaxFileSize <= 0 || c.MaxFileSize >= totalInputSize)
+                {
+                    eligible.Add(c);
+                }
+            }
+        }
+
+        // Sort by lowest ping (nearest geographical distance and highest network responsiveness)
+        eligible.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
+
+        return eligible;
+    }
+
+    private static void AddFolderToZip(ZipArchive archive, string folderPath, string relativePath)
+    {
+        DirectoryInfo di = new DirectoryInfo(folderPath);
+        foreach (FileInfo file in di.GetFiles())
+        {
+            string entryName = Path.Combine(relativePath, file.Name).Replace('\\', '/');
+            archive.CreateEntryFromFile(file.FullName, entryName, CompressionLevel.NoCompression);
+        }
+        foreach (DirectoryInfo subDir in di.GetDirectories())
+        {
+            AddFolderToZip(archive, subDir.FullName, Path.Combine(relativePath, subDir.Name));
+        }
     }
 
     private void DoUpload()
     {
         string tempZipPath = null;
-        string activeServerHostName = "";
+        string activeServerHost = "";
 
         try
         {
+            // 1. Calculate uncompressed size (since ZIP uses NoCompression, this is accurate)
             long totalInputSize = CalculateTotalInputSize();
 
-            // STEP 1: Test connection and ping instances BEFORE compression
             if (!this.IsDisposed)
             {
                 this.BeginInvoke((Action)(() =>
                 {
-                    lblStatus.Text = "Sprawdzanie połączenia i test pingu serwerów Send...";
+                    lblStatus.Text = "Sprawdzanie serwerów z GitHub (uptime i ping)...";
                 }));
             }
 
-            List<string> candidateUrls = LoadCandidateUrls();
-            List<SendServer> probedServers = ProbeAllServers(candidateUrls, 2500);
+            // 2. Discover instances from GitHub + built-in fallback
+            List<SendInstance> candidates = DiscoverInstances();
 
             if (isCancelled) return;
 
-            List<SendServer> allAlive = new List<SendServer>();
-            long maxLimitAcrossAll = 0;
-            foreach (SendServer s in probedServers)
-            {
-                if (s.IsAlive)
-                {
-                    allAlive.Add(s);
-                    if (s.MaxFileSize > maxLimitAcrossAll) maxLimitAcrossAll = s.MaxFileSize;
-                }
-            }
+            // 3. Evaluate connection, limits, uptime, and ping
+            List<SendInstance> eligibleServers = EvaluateInstances(candidates, totalInputSize);
 
-            if (allAlive.Count == 0)
+            if (isCancelled) return;
+
+            if (eligibleServers.Count == 0)
             {
+                // Check if any server was alive but the file was too large
+                long maxFoundLimit = 0;
+                bool anyAlive = false;
+                foreach (var c in candidates)
+                {
+                    if (c.IsAlive)
+                    {
+                        anyAlive = true;
+                        if (c.MaxFileSize > maxFoundLimit) maxFoundLimit = c.MaxFileSize;
+                    }
+                }
+
                 if (!this.IsDisposed)
                 {
                     this.BeginInvoke((Action)(() =>
                     {
-                        lblStatus.Text = "Błąd: Brak połączenia z serwerami Send (sprawdź internet).";
+                        if (anyAlive && totalInputSize > maxFoundLimit && maxFoundLimit > 0)
+                        {
+                            lblStatus.Text = string.Format("Błąd: Rozmiar ({0}) przekracza limit największego serwera ({1}).",
+                                FormatBytes(totalInputSize), FormatBytes(maxFoundLimit));
+                        }
+                        else
+                        {
+                            lblStatus.Text = "Błąd: Brak połączenia z serwerami Send (sprawdź internet).";
+                        }
                         lblStatus.ForeColor = Color.Red;
                         progressBar.Visible = false;
                         btnClose.Text = "Zamknij";
@@ -431,39 +504,10 @@ public class UploadForm : Form
                 return;
             }
 
-            // Check if estimated raw size already exceeds the largest server
-            if (totalInputSize > 0 && maxLimitAcrossAll > 0 && totalInputSize > maxLimitAcrossAll)
-            {
-                if (!this.IsDisposed)
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        lblStatus.Text = string.Format("Błąd: Rozmiar plików ({0}) przekracza maksymalny limit serwerów ({1}).",
-                            FormatBytes(totalInputSize), FormatBytes(maxLimitAcrossAll));
-                        lblStatus.ForeColor = Color.Red;
-                        progressBar.Visible = false;
-                        btnClose.Text = "Zamknij";
-                    }));
-                }
-                return;
-            }
+            SendInstance bestServer = eligibleServers[0];
+            activeServerHost = bestServer.Host;
 
-            // Filter alive servers that can handle the estimated size
-            List<SendServer> aliveServers = new List<SendServer>();
-            foreach (SendServer s in allAlive)
-            {
-                if (totalInputSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= totalInputSize)
-                {
-                    aliveServers.Add(s);
-                }
-            }
-            if (aliveServers.Count == 0) aliveServers.AddRange(allAlive);
-            aliveServers.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
-
-            SendServer selectedServer = aliveServers[0];
-            activeServerHostName = selectedServer.HostName;
-
-            // STEP 2: Compression (only executed after verified working connection)
+            // 4. Compression (only runs after size and server are confirmed)
             string targetFileToUpload;
             bool needZip = (fileArgs.Length > 1) || (fileArgs.Length == 1 && Directory.Exists(fileArgs[0]));
 
@@ -473,7 +517,8 @@ public class UploadForm : Form
                 {
                     this.BeginInvoke((Action)(() =>
                     {
-                        lblStatus.Text = string.Format("{0} (ping: {1} ms) • Pakowanie ZIP (bez kompresji)...", selectedServer.HostName, selectedServer.PingMs);
+                        lblStatus.Text = string.Format("{0} (ping: {1} ms • Uptime: {2:0.0}%) • Pakowanie ZIP...",
+                            bestServer.Host, bestServer.PingMs, bestServer.Uptime);
                     }));
                 }
 
@@ -529,72 +574,17 @@ public class UploadForm : Form
 
             if (isCancelled) return;
 
-            // STEP 2.5: Verify ACTUAL packed file size on disk after compression
-            long actualPackedSize = 0;
-            try
-            {
-                if (File.Exists(targetFileToUpload))
-                {
-                    actualPackedSize = new FileInfo(targetFileToUpload).Length;
-                }
-            }
-            catch { }
-
-            // Filter servers that can definitely accept the final packed file size
-            List<SendServer> eligibleServers = new List<SendServer>();
-            foreach (SendServer s in aliveServers)
-            {
-                if (actualPackedSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= actualPackedSize)
-                {
-                    eligibleServers.Add(s);
-                }
-            }
-
-            // If none of the initial subset fits, re-evaluate against all alive servers
-            if (eligibleServers.Count == 0)
-            {
-                long biggestLimit = 0;
-                foreach (SendServer s in allAlive)
-                {
-                    if (s.MaxFileSize > biggestLimit) biggestLimit = s.MaxFileSize;
-                    if (actualPackedSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= actualPackedSize)
-                    {
-                        eligibleServers.Add(s);
-                    }
-                }
-
-                if (eligibleServers.Count == 0)
-                {
-                    if (!this.IsDisposed)
-                    {
-                        this.BeginInvoke((Action)(() =>
-                        {
-                            string zipNote = needZip ? "paczki ZIP " : "";
-                            lblStatus.Text = string.Format("Błąd: Rozmiar {0}({1}) przekracza limit serwerów (maks. {2}).",
-                                zipNote, FormatBytes(actualPackedSize), FormatBytes(biggestLimit));
-                            lblStatus.ForeColor = Color.Red;
-                            progressBar.Visible = false;
-                            btnClose.Text = "Zamknij";
-                        }));
-                    }
-                    return;
-                }
-                eligibleServers.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
-            }
-
-            aliveServers = eligibleServers;
-
-            // STEP 3: Upload with automatic fallback to backup instances
+            // 5. Upload with automatic fallback to backup instances
             int finalExitCode = -1;
             string finalStdout = "";
             string finalStderr = "";
 
-            for (int i = 0; i < aliveServers.Count; i++)
+            for (int i = 0; i < eligibleServers.Count; i++)
             {
                 if (isCancelled) return;
 
-                SendServer currentServer = aliveServers[i];
-                activeServerHostName = currentServer.HostName;
+                SendInstance current = eligibleServers[i];
+                activeServerHost = current.Host;
 
                 if (!this.IsDisposed)
                 {
@@ -602,27 +592,29 @@ public class UploadForm : Form
                     {
                         if (i > 0)
                         {
-                            lblStatus.Text = string.Format("Przełączono na zapasowy: {0} ({1} ms) • Wysyłanie...", currentServer.HostName, currentServer.PingMs);
+                            lblStatus.Text = string.Format("Zapasowy: {0} ({1} ms • Uptime: {2:0.0}%) • Wysyłanie...",
+                                current.Host, current.PingMs, current.Uptime);
                         }
                         else
                         {
-                            lblStatus.Text = string.Format("{0} (ping: {1} ms) • Szyfrowanie i wysyłanie...", currentServer.HostName, currentServer.PingMs);
+                            lblStatus.Text = string.Format("{0} ({1} ms • {2}) • Szyfrowanie i wysyłanie...",
+                                current.Host, current.PingMs, current.Country);
                         }
                         progressBar.Style = ProgressBarStyle.Marquee;
                     }));
                 }
 
-                int targetDownloads = Math.Min(10, currentServer.MaxDownloads > 0 ? currentServer.MaxDownloads : 10);
+                int targetDownloads = Math.Min(10, current.MaxDownloads > 0 ? current.MaxDownloads : 10);
                 long desiredExpireSec = 2L * 86400L;
-                long effectiveExpireSec = (currentServer.MaxExpireSec > 0 && currentServer.MaxExpireSec < desiredExpireSec)
-                    ? currentServer.MaxExpireSec
+                long effectiveExpireSec = (current.MaxExpireSec > 0 && current.MaxExpireSec < desiredExpireSec)
+                    ? current.MaxExpireSec
                     : desiredExpireSec;
                 string expireParam = (effectiveExpireSec >= 86400) ? (effectiveExpireSec / 86400) + "d" : (effectiveExpireSec / 3600) + "h";
 
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = @"C:\bin\ffsend.exe";
                 psi.Arguments = string.Format("upload --host \"{0}\" -f -d {1} -e {2} -c -y \"{3}\"",
-                    currentServer.Url, targetDownloads, expireParam, targetFileToUpload);
+                    current.Url, targetDownloads, expireParam, targetFileToUpload);
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
@@ -652,7 +644,7 @@ public class UploadForm : Form
                                         string line = lineBuf.ToString();
                                         lineBuf.Length = 0;
                                         sbErr.AppendLine(line);
-                                        ParseAndReportProgress(currentServer.HostName, line);
+                                        ParseAndReportProgress(current.Host, line);
                                     }
                                 }
                                 else
@@ -664,7 +656,7 @@ public class UploadForm : Form
                             {
                                 string line = lineBuf.ToString();
                                 sbErr.AppendLine(line);
-                                ParseAndReportProgress(currentServer.HostName, line);
+                                ParseAndReportProgress(current.Host, line);
                             }
                         }
                     }
@@ -681,7 +673,6 @@ public class UploadForm : Form
                 finalStdout = stdout;
                 finalStderr = sbErr.ToString();
 
-                // Check if successful
                 string extractedUrl = ExtractShareUrl(stdout);
                 if (finalExitCode == 0 && !string.IsNullOrEmpty(extractedUrl))
                 {
@@ -689,16 +680,16 @@ public class UploadForm : Form
                     break;
                 }
 
-                // If failed and more servers exist, announce fallback and continue
-                if (i < aliveServers.Count - 1)
+                // If failed, notify about fallback
+                if (i < eligibleServers.Count - 1)
                 {
-                    SendServer nextServer = aliveServers[i + 1];
+                    SendInstance next = eligibleServers[i + 1];
                     if (!this.IsDisposed)
                     {
                         this.BeginInvoke((Action)(() =>
                         {
-                            lblStatus.Text = string.Format("Błąd na {0}! Przełączanie na zapasowy serwer: {1} ({2} ms)...",
-                                currentServer.HostName, nextServer.HostName, nextServer.PingMs);
+                            lblStatus.Text = string.Format("Błąd na {0}! Przełączanie na: {1} ({2} ms)...",
+                                current.Host, next.Host, next.PingMs);
                         }));
                     }
                     Thread.Sleep(500);
@@ -707,14 +698,14 @@ public class UploadForm : Form
 
             if (!this.IsDisposed)
             {
-                this.BeginInvoke((Action)(() => OnUploadCompleted(activeServerHostName, finalExitCode, finalStdout, finalStderr)));
+                this.BeginInvoke((Action)(() => OnUploadCompleted(activeServerHost, finalExitCode, finalStdout, finalStderr)));
             }
         }
         catch (Exception ex)
         {
             if (!this.IsDisposed)
             {
-                this.BeginInvoke((Action)(() => OnUploadCompleted(activeServerHostName, -99, "", ex.Message)));
+                this.BeginInvoke((Action)(() => OnUploadCompleted(activeServerHost, -99, "", ex.Message)));
             }
         }
         finally
@@ -785,8 +776,6 @@ public class UploadForm : Form
 
     private void OnUploadCompleted(string hostName, int exitCode, string stdout, string stderr)
     {
-        isFinished = true;
-
         if (exitCode == 0 && !string.IsNullOrEmpty(shareUrl))
         {
             for (int i = 0; i < 10; i++)
