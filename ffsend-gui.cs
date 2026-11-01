@@ -23,6 +23,10 @@ static class Program
             Application.Run(new UploadForm(args));
         }
         catch { }
+        finally
+        {
+            Environment.Exit(0);
+        }
     }
 }
 
@@ -361,6 +365,23 @@ public class UploadForm : Form
         return total;
     }
 
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024L * 1024L * 1024L)
+        {
+            return string.Format("{0:0.##} GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+        if (bytes >= 1024L * 1024L)
+        {
+            return string.Format("{0:0.##} MB", (double)bytes / (1024.0 * 1024.0));
+        }
+        if (bytes >= 1024L)
+        {
+            return string.Format("{0:0.##} KB", (double)bytes / 1024.0);
+        }
+        return bytes + " B";
+    }
+
     private void DoUpload()
     {
         string tempZipPath = null;
@@ -384,23 +405,18 @@ public class UploadForm : Form
 
             if (isCancelled) return;
 
-            // Filter alive servers that can handle the upload file size
-            List<SendServer> aliveServers = new List<SendServer>();
+            List<SendServer> allAlive = new List<SendServer>();
+            long maxLimitAcrossAll = 0;
             foreach (SendServer s in probedServers)
             {
                 if (s.IsAlive)
                 {
-                    if (totalInputSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= totalInputSize)
-                    {
-                        aliveServers.Add(s);
-                    }
+                    allAlive.Add(s);
+                    if (s.MaxFileSize > maxLimitAcrossAll) maxLimitAcrossAll = s.MaxFileSize;
                 }
             }
 
-            // Sort by ping ascending (fastest responding first)
-            aliveServers.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
-
-            if (aliveServers.Count == 0)
+            if (allAlive.Count == 0)
             {
                 if (!this.IsDisposed)
                 {
@@ -414,6 +430,35 @@ public class UploadForm : Form
                 }
                 return;
             }
+
+            // Check if estimated raw size already exceeds the largest server
+            if (totalInputSize > 0 && maxLimitAcrossAll > 0 && totalInputSize > maxLimitAcrossAll)
+            {
+                if (!this.IsDisposed)
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        lblStatus.Text = string.Format("Błąd: Rozmiar plików ({0}) przekracza maksymalny limit serwerów ({1}).",
+                            FormatBytes(totalInputSize), FormatBytes(maxLimitAcrossAll));
+                        lblStatus.ForeColor = Color.Red;
+                        progressBar.Visible = false;
+                        btnClose.Text = "Zamknij";
+                    }));
+                }
+                return;
+            }
+
+            // Filter alive servers that can handle the estimated size
+            List<SendServer> aliveServers = new List<SendServer>();
+            foreach (SendServer s in allAlive)
+            {
+                if (totalInputSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= totalInputSize)
+                {
+                    aliveServers.Add(s);
+                }
+            }
+            if (aliveServers.Count == 0) aliveServers.AddRange(allAlive);
+            aliveServers.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
 
             SendServer selectedServer = aliveServers[0];
             activeServerHostName = selectedServer.HostName;
@@ -483,6 +528,61 @@ public class UploadForm : Form
             }
 
             if (isCancelled) return;
+
+            // STEP 2.5: Verify ACTUAL packed file size on disk after compression
+            long actualPackedSize = 0;
+            try
+            {
+                if (File.Exists(targetFileToUpload))
+                {
+                    actualPackedSize = new FileInfo(targetFileToUpload).Length;
+                }
+            }
+            catch { }
+
+            // Filter servers that can definitely accept the final packed file size
+            List<SendServer> eligibleServers = new List<SendServer>();
+            foreach (SendServer s in aliveServers)
+            {
+                if (actualPackedSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= actualPackedSize)
+                {
+                    eligibleServers.Add(s);
+                }
+            }
+
+            // If none of the initial subset fits, re-evaluate against all alive servers
+            if (eligibleServers.Count == 0)
+            {
+                long biggestLimit = 0;
+                foreach (SendServer s in allAlive)
+                {
+                    if (s.MaxFileSize > biggestLimit) biggestLimit = s.MaxFileSize;
+                    if (actualPackedSize <= 0 || s.MaxFileSize <= 0 || s.MaxFileSize >= actualPackedSize)
+                    {
+                        eligibleServers.Add(s);
+                    }
+                }
+
+                if (eligibleServers.Count == 0)
+                {
+                    if (!this.IsDisposed)
+                    {
+                        this.BeginInvoke((Action)(() =>
+                        {
+                            string zipNote = needZip ? "paczki ZIP " : "";
+                            lblStatus.Text = string.Format("Błąd: Rozmiar {0}({1}) przekracza limit serwerów (maks. {2}).",
+                                zipNote, FormatBytes(actualPackedSize), FormatBytes(biggestLimit));
+                            lblStatus.ForeColor = Color.Red;
+                            progressBar.Visible = false;
+                            btnClose.Text = "Zamknij";
+                        }));
+                    }
+                    return;
+                }
+                eligibleServers.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
+            }
+
+            aliveServers = eligibleServers;
 
             // STEP 3: Upload with automatic fallback to backup instances
             int finalExitCode = -1;
@@ -724,15 +824,27 @@ public class UploadForm : Form
     private void BtnClose_Click(object sender, EventArgs e)
     {
         isCancelled = true;
+        try
+        {
+            if (uploadProcess != null && !uploadProcess.HasExited)
+            {
+                uploadProcess.Kill();
+            }
+        }
+        catch { }
         this.Close();
     }
 
     private void UploadForm_FormClosing(object sender, FormClosingEventArgs e)
     {
         isCancelled = true;
-        if (!isFinished && uploadProcess != null && !uploadProcess.HasExited)
+        try
         {
-            try { uploadProcess.Kill(); } catch { }
+            if (uploadProcess != null && !uploadProcess.HasExited)
+            {
+                uploadProcess.Kill();
+            }
         }
+        catch { }
     }
 }
