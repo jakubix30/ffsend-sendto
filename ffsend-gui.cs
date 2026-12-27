@@ -6,10 +6,220 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
+
+static class NativeMethods
+{
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDC(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
+    public static void ApplyDarkTitleBar(IntPtr hwnd, bool dark)
+    {
+        try
+        {
+            int val = dark ? 1 : 0;
+            DwmSetWindowAttribute(hwnd, 20, ref val, sizeof(int));
+        }
+        catch { }
+    }
+
+    public static bool IsSystemDarkMode()
+    {
+        try
+        {
+            object v = Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "AppsUseLightTheme",
+                1);
+            if (v != null && Convert.ToInt32(v) == 0) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    public static double ResolveDpiScale(int dpiScalePercent)
+    {
+        if (dpiScalePercent >= 50)
+        {
+            return dpiScalePercent / 100.0;
+        }
+        try
+        {
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            if (hdc != IntPtr.Zero)
+            {
+                int dpi = GetDeviceCaps(hdc, 90); // LOGPIXELSY
+                ReleaseDC(IntPtr.Zero, hdc);
+                if (dpi > 0) return dpi / 96.0;
+            }
+        }
+        catch { }
+        return 1.0;
+    }
+}
+
+public class AppConfig
+{
+    public string FfsendPath = "ffsend.exe";
+    public string ArchiveFormat = "zip"; // zip, tar, tar.gz, 7z
+    public string CompressionLevel = "store"; // store, fast, normal, ultra
+    public string SevenZipPath = "7z.exe";
+    public int DownloadLimit = 10;
+    public int ExpiryDays = 2;
+    public bool CheckPing = true;
+    public bool CheckUptime = true;
+    public int MinUptimePercent = 80;
+    public bool UseGitHubDiscovery = true;
+    public int AutoCloseMs = 1500;
+    public string Theme = "system"; // system, light, dark
+    public int DpiScalePercent = 0; // 0 = auto
+    public int FontSize = 9;
+    public List<string> ManualInstances = new List<string>(DefaultInstances);
+
+    public static readonly string[] DefaultInstances = new string[]
+    {
+        "https://send.turingpoint.de",
+        "https://send.codespace.cz",
+        "https://upload.nolog.cz",
+        "https://send.hostnetwork.xyz",
+        "https://drop.chapril.org",
+        "https://send.vis.ee"
+    };
+
+    public int GetCompressionLevelInt()
+    {
+        if (CompressionLevel == "fast") return 1;
+        if (CompressionLevel == "normal") return 5;
+        if (CompressionLevel == "ultra") return 9;
+        return 0;
+    }
+
+    public bool ShouldUseDarkMode()
+    {
+        if (Theme == "dark") return true;
+        if (Theme == "light") return false;
+        return NativeMethods.IsSystemDarkMode();
+    }
+
+    public static string GetConfigPath()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ffsend-sendto");
+        return Path.Combine(dir, "config.ini");
+    }
+
+    public static AppConfig Load()
+    {
+        AppConfig cfg = new AppConfig();
+        string path = GetConfigPath();
+        if (!File.Exists(path)) return cfg;
+
+        List<string> parsedInstances = new List<string>();
+        try
+        {
+            string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+            bool inInstances = false;
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith("#") || line.StartsWith(";")) continue;
+                if (line.Equals("[instances]", StringComparison.OrdinalIgnoreCase))
+                {
+                    inInstances = true;
+                    continue;
+                }
+                if (line.StartsWith("["))
+                {
+                    inInstances = false;
+                    continue;
+                }
+
+                if (inInstances)
+                {
+                    parsedInstances.Add(line);
+                    continue;
+                }
+
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string val = line.Substring(eq + 1).Trim();
+
+                int intVal;
+                if (key == "ffsendpath") cfg.FfsendPath = val;
+                else if (key == "archiveformat") cfg.ArchiveFormat = val.ToLowerInvariant();
+                else if (key == "compressionlevel") cfg.CompressionLevel = val.ToLowerInvariant();
+                else if (key == "sevenzippath") cfg.SevenZipPath = val;
+                else if (key == "downloadlimit" && int.TryParse(val, out intVal)) cfg.DownloadLimit = Math.Max(1, Math.Min(1000, intVal));
+                else if (key == "expirydays" && int.TryParse(val, out intVal)) cfg.ExpiryDays = Math.Max(1, Math.Min(30, intVal));
+                else if (key == "checkping") cfg.CheckPing = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "checkuptime") cfg.CheckUptime = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "minuptimepercent" && int.TryParse(val, out intVal)) cfg.MinUptimePercent = Math.Max(0, Math.Min(100, intVal));
+                else if (key == "usegithubdiscovery") cfg.UseGitHubDiscovery = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "autoclosems" && int.TryParse(val, out intVal)) cfg.AutoCloseMs = Math.Max(0, Math.Min(60000, intVal));
+                else if (key == "theme") cfg.Theme = val.ToLowerInvariant();
+                else if (key == "dpiscalepercent" && int.TryParse(val, out intVal)) cfg.DpiScalePercent = Math.Max(0, Math.Min(300, intVal));
+                else if (key == "fontsize" && int.TryParse(val, out intVal)) cfg.FontSize = Math.Max(7, Math.Min(24, intVal));
+            }
+        }
+        catch { }
+
+        if (parsedInstances.Count > 0)
+        {
+            cfg.ManualInstances = parsedInstances;
+        }
+        return cfg;
+    }
+
+    public void Save()
+    {
+        try
+        {
+            string path = GetConfigPath();
+            string dir = Path.GetDirectoryName(path);
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("[settings]");
+            sb.AppendLine("ffsendPath=" + FfsendPath);
+            sb.AppendLine("archiveFormat=" + ArchiveFormat);
+            sb.AppendLine("compressionLevel=" + CompressionLevel);
+            sb.AppendLine("sevenZipPath=" + SevenZipPath);
+            sb.AppendLine("downloadLimit=" + DownloadLimit);
+            sb.AppendLine("expiryDays=" + ExpiryDays);
+            sb.AppendLine("checkPing=" + (CheckPing ? "true" : "false"));
+            sb.AppendLine("checkUptime=" + (CheckUptime ? "true" : "false"));
+            sb.AppendLine("minUptimePercent=" + MinUptimePercent);
+            sb.AppendLine("useGitHubDiscovery=" + (UseGitHubDiscovery ? "true" : "false"));
+            sb.AppendLine("autoCloseMs=" + AutoCloseMs);
+            sb.AppendLine("theme=" + Theme);
+            sb.AppendLine("dpiScalePercent=" + DpiScalePercent);
+            sb.AppendLine("fontSize=" + FontSize);
+            sb.AppendLine();
+            sb.AppendLine("[instances]");
+            foreach (string u in ManualInstances)
+            {
+                string trimmed = u.Trim();
+                if (!string.IsNullOrEmpty(trimmed)) sb.AppendLine(trimmed);
+            }
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+        }
+        catch { }
+    }
+}
 
 static class Program
 {
@@ -20,7 +230,16 @@ static class Program
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new UploadForm(args));
+            AppConfig cfg = AppConfig.Load();
+
+            if (args == null || args.Length == 0 || (args.Length == 1 && (args[0] == "--settings" || args[0] == "-s")))
+            {
+                Application.Run(new SettingsForm(cfg));
+            }
+            else
+            {
+                Application.Run(new UploadForm(args, cfg));
+            }
         }
         catch { }
         finally
@@ -32,24 +251,245 @@ static class Program
 
 public class SendInstance
 {
-    public string Url { get; set; }
-    public string Host { get; set; }
-    public string Country { get; set; }
-    public string Slug { get; set; }
-    public double Uptime { get; set; }
-    public long PingMs { get; set; }
-    public bool IsAlive { get; set; }
-    public int MaxDownloads { get; set; }
-    public long MaxExpireSec { get; set; }
-    public long MaxFileSize { get; set; }
+    public string Url;
+    public string Host;
+    public string Country;
+    public string Slug;
+    public double Uptime = 99.0;
+    public long PingMs = 9999;
+    public bool IsAlive;
+    public int MaxDownloads = 10;
+    public long MaxExpireSec = 172800;
+    public long MaxFileSize = 2684354560L;
+}
 
-    public SendInstance()
+static class ToolFinder
+{
+    public static string FindInPath(string exeName)
     {
-        Uptime = 99.0;
-        PingMs = 9999;
-        MaxDownloads = 10;
-        MaxExpireSec = 172800; // 2 days
-        MaxFileSize = 2684354560L; // 2.5 GB
+        if (string.IsNullOrEmpty(exeName)) return null;
+        if (File.Exists(exeName)) return Path.GetFullPath(exeName);
+
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        string[] dirs = pathEnv.Split(';');
+        foreach (string d in dirs)
+        {
+            string dir = d.Trim();
+            if (string.IsNullOrEmpty(dir)) continue;
+            try
+            {
+                string candidate = Path.Combine(dir, exeName);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    public static string ResolveFfsend(AppConfig cfg)
+    {
+        string p = FindInPath(cfg.FfsendPath);
+        if (p != null) return p;
+        p = FindInPath("ffsend.exe");
+        if (p != null) return p;
+        if (File.Exists(@"C:\bin\ffsend.exe")) return @"C:\bin\ffsend.exe";
+        return null;
+    }
+
+    public static string Resolve7z(AppConfig cfg)
+    {
+        string p = FindInPath(cfg.SevenZipPath);
+        if (p != null) return p;
+        p = FindInPath("7z.exe");
+        if (p != null) return p;
+        string[] common = new string[] { @"C:\Program Files\7-Zip\7z.exe", @"C:\Program Files (x86)\7-Zip\7z.exe" };
+        foreach (string c in common)
+        {
+            if (File.Exists(c)) return c;
+        }
+        return null;
+    }
+
+    public static string ResolveTar()
+    {
+        string p = FindInPath("tar.exe");
+        if (p != null) return p;
+        if (File.Exists(@"C:\Windows\System32\tar.exe")) return @"C:\Windows\System32\tar.exe";
+        return null;
+    }
+}
+
+public class SettingsForm : Form
+{
+    private AppConfig cfg;
+    private TextBox txtFfsend;
+    private ComboBox cbFormat;
+    private ComboBox cbCompression;
+    private TextBox txt7z;
+    private NumericUpDown numDl;
+    private NumericUpDown numDays;
+    private CheckBox chkPing;
+    private CheckBox chkUptime;
+    private CheckBox chkGitHub;
+    private NumericUpDown numMinUptime;
+    private NumericUpDown numAutoClose;
+    private ComboBox cbTheme;
+    private NumericUpDown numDpi;
+    private NumericUpDown numFont;
+    private TextBox txtInstances;
+
+    public SettingsForm(AppConfig config)
+    {
+        cfg = config;
+        BuildUi();
+    }
+
+    private void BuildUi()
+    {
+        bool dark = cfg.ShouldUseDarkMode();
+        double sc = NativeMethods.ResolveDpiScale(cfg.DpiScalePercent);
+
+        Color bg = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(248, 249, 250);
+        Color fg = dark ? Color.FromArgb(240, 240, 240) : Color.FromArgb(25, 25, 25);
+        Color ctrlBg = dark ? Color.FromArgb(45, 45, 45) : Color.White;
+
+        Func<int, int> S = px => (int)Math.Round(px * sc);
+
+        this.Text = "Send (ffsend) — Ustawienia";
+        this.FormBorderStyle = FormBorderStyle.FixedDialog;
+        this.MaximizeBox = false;
+        this.StartPosition = FormStartPosition.CenterScreen;
+        this.ClientSize = new Size(S(460), S(560));
+        this.Font = new Font("Segoe UI", (float)cfg.FontSize);
+        this.BackColor = bg;
+        this.ForeColor = fg;
+
+        try { this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        NativeMethods.ApplyDarkTitleBar(this.Handle, dark);
+
+        int y = S(14);
+        Action<string, Control> addRow = (label, ctrl) =>
+        {
+            Label lbl = new Label();
+            lbl.Text = label;
+            lbl.Location = new Point(S(16), y + S(3));
+            lbl.Size = new Size(S(190), S(22));
+            lbl.ForeColor = fg;
+            this.Controls.Add(lbl);
+
+            ctrl.Location = new Point(S(210), y);
+            ctrl.Size = new Size(S(230), S(24));
+            if (ctrl is TextBox || ctrl is ComboBox || ctrl is NumericUpDown)
+            {
+                ctrl.BackColor = ctrlBg;
+                ctrl.ForeColor = fg;
+            }
+            this.Controls.Add(ctrl);
+            y += S(30);
+        };
+
+        txtFfsend = new TextBox { Text = cfg.FfsendPath };
+        addRow("Ścieżka do ffsend.exe:", txtFfsend);
+
+        cbFormat = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        cbFormat.Items.AddRange(new object[] { "zip", "tar", "tar.gz", "7z" });
+        cbFormat.SelectedItem = cfg.ArchiveFormat;
+        if (cbFormat.SelectedIndex < 0) cbFormat.SelectedIndex = 0;
+        addRow("Format archiwum:", cbFormat);
+
+        cbCompression = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        cbCompression.Items.AddRange(new object[] { "store", "fast", "normal", "ultra" });
+        cbCompression.SelectedItem = cfg.CompressionLevel;
+        if (cbCompression.SelectedIndex < 0) cbCompression.SelectedIndex = 0;
+        addRow("Poziom kompresji:", cbCompression);
+
+        txt7z = new TextBox { Text = cfg.SevenZipPath };
+        addRow("Ścieżka do 7z.exe:", txt7z);
+
+        numDl = new NumericUpDown { Minimum = 1, Maximum = 1000, Value = cfg.DownloadLimit };
+        addRow("Limit pobrań:", numDl);
+
+        numDays = new NumericUpDown { Minimum = 1, Maximum = 30, Value = cfg.ExpiryDays };
+        addRow("Ważność (dni):", numDays);
+
+        numMinUptime = new NumericUpDown { Minimum = 0, Maximum = 100, Value = cfg.MinUptimePercent };
+        addRow("Min. uptime (%):", numMinUptime);
+
+        numAutoClose = new NumericUpDown { Minimum = 0, Maximum = 60000, Increment = 250, Value = cfg.AutoCloseMs };
+        addRow("Auto-zamknięcie (ms):", numAutoClose);
+
+        cbTheme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        cbTheme.Items.AddRange(new object[] { "system", "light", "dark" });
+        cbTheme.SelectedItem = cfg.Theme;
+        if (cbTheme.SelectedIndex < 0) cbTheme.SelectedIndex = 0;
+        addRow("Motyw okna:", cbTheme);
+
+        numDpi = new NumericUpDown { Minimum = 0, Maximum = 300, Increment = 25, Value = cfg.DpiScalePercent };
+        addRow("Skala DPI % (0 = auto):", numDpi);
+
+        numFont = new NumericUpDown { Minimum = 7, Maximum = 24, Value = cfg.FontSize };
+        addRow("Rozmiar czcionki (pt):", numFont);
+
+        chkPing = new CheckBox { Text = "Testuj ping serwerów (szybki early-exit)", Checked = cfg.CheckPing, Location = new Point(S(16), y), Size = new Size(S(424), S(22)), ForeColor = fg };
+        this.Controls.Add(chkPing); y += S(24);
+
+        chkUptime = new CheckBox { Text = "Sprawdzaj uptime na GitHub", Checked = cfg.CheckUptime, Location = new Point(S(16), y), Size = new Size(S(424), S(22)), ForeColor = fg };
+        this.Controls.Add(chkUptime); y += S(24);
+
+        chkGitHub = new CheckBox { Text = "Zapasowe wyszukiwanie instancji z GitHub", Checked = cfg.UseGitHubDiscovery, Location = new Point(S(16), y), Size = new Size(S(424), S(22)), ForeColor = fg };
+        this.Controls.Add(chkGitHub); y += S(28);
+
+        Label lblInst = new Label { Text = "Lista instancji (jedna na linię):", Location = new Point(S(16), y), Size = new Size(S(424), S(20)), ForeColor = fg };
+        this.Controls.Add(lblInst); y += S(22);
+
+        txtInstances = new TextBox
+        {
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            Location = new Point(S(16), y),
+            Size = new Size(S(424), S(88)),
+            BackColor = ctrlBg,
+            ForeColor = fg,
+            Text = string.Join("\r\n", cfg.ManualInstances.ToArray())
+        };
+        this.Controls.Add(txtInstances); y += S(96);
+
+        Button btnSave = new Button { Text = "Zapisz", Location = new Point(S(260), y), Size = new Size(S(85), S(30)), BackColor = ctrlBg, ForeColor = fg, FlatStyle = FlatStyle.Flat };
+        btnSave.Click += (s, e) =>
+        {
+            cfg.FfsendPath = txtFfsend.Text.Trim();
+            cfg.ArchiveFormat = cbFormat.SelectedItem.ToString();
+            cfg.CompressionLevel = cbCompression.SelectedItem.ToString();
+            cfg.SevenZipPath = txt7z.Text.Trim();
+            cfg.DownloadLimit = (int)numDl.Value;
+            cfg.ExpiryDays = (int)numDays.Value;
+            cfg.MinUptimePercent = (int)numMinUptime.Value;
+            cfg.AutoCloseMs = (int)numAutoClose.Value;
+            cfg.Theme = cbTheme.SelectedItem.ToString();
+            cfg.DpiScalePercent = (int)numDpi.Value;
+            cfg.FontSize = (int)numFont.Value;
+            cfg.CheckPing = chkPing.Checked;
+            cfg.CheckUptime = chkUptime.Checked;
+            cfg.UseGitHubDiscovery = chkGitHub.Checked;
+
+            List<string> instList = new List<string>();
+            foreach (string line in txtInstances.Lines)
+            {
+                string t = line.Trim();
+                if (!string.IsNullOrEmpty(t) && !t.StartsWith("#")) instList.Add(t);
+            }
+            if (instList.Count == 0) instList.AddRange(AppConfig.DefaultInstances);
+            cfg.ManualInstances = instList;
+
+            cfg.Save();
+            MessageBox.Show("Ustawienia zapisane.", "Send (ffsend)", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            this.Close();
+        };
+        this.Controls.Add(btnSave);
+
+        Button btnClose = new Button { Text = "Anuluj", Location = new Point(S(355), y), Size = new Size(S(85), S(30)), BackColor = ctrlBg, ForeColor = fg, FlatStyle = FlatStyle.Flat };
+        btnClose.Click += (s, e) => this.Close();
+        this.Controls.Add(btnClose);
     }
 }
 
@@ -60,43 +500,49 @@ public class UploadForm : Form
     private ProgressBar progressBar;
     private TextBox txtLink;
     private Button btnClose;
+    private Button btnSettings;
     private PictureBox picIcon;
     private System.Windows.Forms.Timer autoCloseTimer;
     private Process uploadProcess;
     private string[] fileArgs;
+    private AppConfig cfg;
     private string shareUrl = "";
     private volatile bool isCancelled = false;
+    private bool isDark;
 
-    // High-availability default instances closest to Poland (Czechia, Germany, Netherlands)
-    private static readonly SendInstance[] BuiltInInstances = new SendInstance[]
-    {
-        new SendInstance { Url = "https://send.turingpoint.de", Host = "send.turingpoint.de", Country = "Germany 🇩🇪", Slug = "send-turingpoint-de", Uptime = 99.24 },
-        new SendInstance { Url = "https://send.codespace.cz", Host = "send.codespace.cz", Country = "Czechia 🇨🇿", Slug = "send-codespace-cz", Uptime = 99.42 },
-        new SendInstance { Url = "https://upload.nolog.cz", Host = "upload.nolog.cz", Country = "Czechia 🇨🇿", Slug = "upload-nolog-cz", Uptime = 99.93 },
-        new SendInstance { Url = "https://drop.chapril.org", Host = "drop.chapril.org", Country = "Germany 🇩🇪", Slug = "drop-chapril-org", Uptime = 99.49 },
-        new SendInstance { Url = "https://send.vis.ee", Host = "send.vis.ee", Country = "Netherlands 🇳🇱", Slug = "send-vis-ee", Uptime = 99.75 }
-    };
-
-    public UploadForm(string[] args)
+    public UploadForm(string[] args, AppConfig config)
     {
         fileArgs = args;
+        cfg = config;
+        isDark = cfg.ShouldUseDarkMode();
         InitializeComponents();
     }
 
     private void InitializeComponents()
     {
+        double sc = NativeMethods.ResolveDpiScale(cfg.DpiScalePercent);
+        Func<int, int> S = px => (int)Math.Round(px * sc);
+
+        Color bg = isDark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(248, 249, 250);
+        Color fg = isDark ? Color.FromArgb(242, 242, 242) : Color.FromArgb(25, 25, 25);
+        Color muted = isDark ? Color.FromArgb(185, 185, 185) : Color.FromArgb(100, 100, 100);
+        Color ctrlBg = isDark ? Color.FromArgb(45, 45, 45) : Color.White;
+
         this.Text = "Send (ffsend)";
         this.FormBorderStyle = FormBorderStyle.FixedDialog;
         this.MaximizeBox = false;
         this.MinimizeBox = false;
         this.StartPosition = FormStartPosition.CenterScreen;
-        this.ClientSize = new Size(500, 165);
-        this.Font = new Font("Segoe UI", 9F);
-        this.BackColor = Color.FromArgb(248, 249, 250);
+        this.ClientSize = new Size(S(500), S(165));
+        this.Font = new Font("Segoe UI", (float)cfg.FontSize);
+        this.BackColor = bg;
+        this.ForeColor = fg;
+
+        NativeMethods.ApplyDarkTitleBar(this.Handle, isDark);
 
         picIcon = new PictureBox();
-        picIcon.Location = new Point(16, 16);
-        picIcon.Size = new Size(36, 36);
+        picIcon.Location = new Point(S(16), S(16));
+        picIcon.Size = new Size(S(36), S(36));
         picIcon.SizeMode = PictureBoxSizeMode.Zoom;
 
         try
@@ -106,132 +552,115 @@ public class UploadForm : Form
             picIcon.Image = appIcon.ToBitmap();
         }
         catch { }
-
         this.Controls.Add(picIcon);
 
         lblTitle = new Label();
-        lblTitle.Location = new Point(62, 14);
-        lblTitle.Size = new Size(422, 22);
-        lblTitle.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+        lblTitle.Location = new Point(S(62), S(14));
+        lblTitle.Size = new Size(S(422), S(24));
+        lblTitle.Font = new Font("Segoe UI", (float)(cfg.FontSize + 1.5), FontStyle.Bold);
+        lblTitle.ForeColor = fg;
         lblTitle.AutoEllipsis = true;
-
-        if (fileArgs == null || fileArgs.Length == 0)
-        {
-            lblTitle.Text = "Nie wybrano pliku";
-        }
-        else if (fileArgs.Length == 1)
-        {
-            if (Directory.Exists(fileArgs[0]))
-            {
-                lblTitle.Text = Path.GetFileName(fileArgs[0].TrimEnd('\\', '/')) + ".zip";
-            }
-            else
-            {
-                lblTitle.Text = Path.GetFileName(fileArgs[0]);
-            }
-        }
-        else
-        {
-            string firstBase = Path.GetFileNameWithoutExtension(fileArgs[0]);
-            lblTitle.Text = string.Format("{0}_paczka.zip", firstBase);
-        }
+        lblTitle.Text = GetInitialTitle();
         this.Controls.Add(lblTitle);
 
         lblStatus = new Label();
-        lblStatus.Location = new Point(62, 38);
-        lblStatus.Size = new Size(422, 20);
-        lblStatus.ForeColor = Color.FromArgb(100, 100, 100);
-        lblStatus.Text = "Wyszukiwanie serwerów Send...";
+        lblStatus.Location = new Point(S(62), S(40));
+        lblStatus.Size = new Size(S(422), S(22));
+        lblStatus.ForeColor = muted;
+        lblStatus.Text = "Sprawdzanie połączenia...";
         lblStatus.AutoEllipsis = true;
         this.Controls.Add(lblStatus);
 
         progressBar = new ProgressBar();
-        progressBar.Location = new Point(16, 70);
-        progressBar.Size = new Size(468, 22);
+        progressBar.Location = new Point(S(16), S(72));
+        progressBar.Size = new Size(S(468), S(22));
         progressBar.Minimum = 0;
         progressBar.Maximum = 100;
-        progressBar.Value = 0;
         progressBar.Style = ProgressBarStyle.Marquee;
         progressBar.MarqueeAnimationSpeed = 30;
         this.Controls.Add(progressBar);
 
         txtLink = new TextBox();
-        txtLink.Location = new Point(16, 70);
-        txtLink.Size = new Size(468, 23);
+        txtLink.Location = new Point(S(16), S(72));
+        txtLink.Size = new Size(S(468), S(24));
         txtLink.ReadOnly = true;
         txtLink.Visible = false;
+        txtLink.BackColor = ctrlBg;
+        txtLink.ForeColor = fg;
         this.Controls.Add(txtLink);
 
+        btnSettings = new Button();
+        btnSettings.Location = new Point(S(16), S(114));
+        btnSettings.Size = new Size(S(105), S(32));
+        btnSettings.Text = "Ustawienia";
+        btnSettings.BackColor = ctrlBg;
+        btnSettings.ForeColor = fg;
+        btnSettings.FlatStyle = FlatStyle.Flat;
+        btnSettings.Click += (s, e) =>
+        {
+            using (SettingsForm sf = new SettingsForm(AppConfig.Load()))
+            {
+                sf.ShowDialog(this);
+            }
+        };
+        this.Controls.Add(btnSettings);
+
         btnClose = new Button();
-        btnClose.Location = new Point(394, 114);
-        btnClose.Size = new Size(90, 32);
+        btnClose.Location = new Point(S(394), S(114));
+        btnClose.Size = new Size(S(90), S(32));
         btnClose.Text = "Anuluj";
-        btnClose.UseVisualStyleBackColor = true;
-        btnClose.Click += BtnClose_Click;
+        btnClose.BackColor = ctrlBg;
+        btnClose.ForeColor = fg;
+        btnClose.FlatStyle = FlatStyle.Flat;
+        btnClose.Click += (s, e) => { isCancelled = true; this.Close(); };
         this.Controls.Add(btnClose);
 
         this.CancelButton = btnClose;
 
         autoCloseTimer = new System.Windows.Forms.Timer();
-        autoCloseTimer.Interval = 1500;
+        autoCloseTimer.Interval = cfg.AutoCloseMs > 0 ? cfg.AutoCloseMs : 1500;
         autoCloseTimer.Tick += (s, e) => { autoCloseTimer.Stop(); this.Close(); };
 
-        this.Shown += UploadForm_Shown;
-        this.FormClosing += UploadForm_FormClosing;
+        this.Shown += (s, e) =>
+        {
+            Thread t = new Thread(DoUpload);
+            t.IsBackground = true;
+            t.Start();
+        };
+        this.FormClosing += (s, e) =>
+        {
+            isCancelled = true;
+            try { if (uploadProcess != null && !uploadProcess.HasExited) uploadProcess.Kill(); } catch { }
+        };
     }
 
-    private void UploadForm_Shown(object sender, EventArgs e)
+    private string GetInitialTitle()
     {
-        if (fileArgs == null || fileArgs.Length == 0)
-        {
-            lblStatus.Text = "Brak pliku do wysłania.";
-            lblStatus.ForeColor = Color.Red;
-            progressBar.Visible = false;
-            btnClose.Text = "Zamknij";
-            return;
-        }
-
-        Thread t = new Thread(DoUpload);
-        t.IsBackground = true;
-        t.Start();
+        if (fileArgs.Length == 1 && !Directory.Exists(fileArgs[0])) return Path.GetFileName(fileArgs[0]);
+        string ext = (cfg.ArchiveFormat == "tar") ? ".tar" : (cfg.ArchiveFormat == "tar.gz") ? ".tar.gz" : (cfg.ArchiveFormat == "7z") ? ".7z" : ".zip";
+        if (fileArgs.Length == 1) return Path.GetFileName(fileArgs[0].TrimEnd('\\', '/')) + ext;
+        return Path.GetFileNameWithoutExtension(fileArgs[0]) + "_paczka" + ext;
     }
 
     private static string FormatBytes(long bytes)
     {
-        if (bytes >= 1024L * 1024L * 1024L)
-        {
-            return string.Format("{0:0.##} GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
-        }
-        if (bytes >= 1024L * 1024L)
-        {
-            return string.Format("{0:0.##} MB", (double)bytes / (1024.0 * 1024.0));
-        }
-        if (bytes >= 1024L)
-        {
-            return string.Format("{0:0.##} KB", (double)bytes / 1024.0);
-        }
+        if (bytes >= 1024L * 1024L * 1024L) return string.Format("{0:0.##} GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        if (bytes >= 1024L * 1024L) return string.Format("{0:0.##} MB", bytes / (1024.0 * 1024.0));
+        if (bytes >= 1024L) return string.Format("{0:0.##} KB", bytes / 1024.0);
         return bytes + " B";
     }
 
-    private long CalculateTotalInputSize()
+    private long CalculateTotalSize()
     {
         long total = 0;
-        if (fileArgs == null) return 0;
         foreach (string item in fileArgs)
         {
             try
             {
-                if (File.Exists(item))
-                {
-                    total += new FileInfo(item).Length;
-                }
+                if (File.Exists(item)) total += new FileInfo(item).Length;
                 else if (Directory.Exists(item))
                 {
-                    DirectoryInfo di = new DirectoryInfo(item);
-                    foreach (FileInfo fi in di.GetFiles("*", SearchOption.AllDirectories))
-                    {
-                        total += fi.Length;
-                    }
+                    foreach (FileInfo fi in new DirectoryInfo(item).GetFiles("*", SearchOption.AllDirectories)) total += fi.Length;
                 }
             }
             catch { }
@@ -239,71 +668,56 @@ public class UploadForm : Form
         return total;
     }
 
-    private List<SendInstance> DiscoverInstances()
+    private List<SendInstance> DiscoverInstances(bool includeGitHub)
     {
         List<SendInstance> list = new List<SendInstance>();
-        HashSet<string> seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Add built-in proven instances first
-        foreach (var inst in BuiltInInstances)
+        Action<string, string, string, double> add = (url, country, slug, up) =>
         {
-            if (seenUrls.Add(inst.Url))
+            string clean = url.Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(clean)) return;
+            if (!clean.StartsWith("http://") && !clean.StartsWith("https://")) clean = "https://" + clean;
+            if (seen.Add(clean))
             {
-                list.Add(new SendInstance
-                {
-                    Url = inst.Url,
-                    Host = inst.Host,
-                    Country = inst.Country,
-                    Slug = inst.Slug,
-                    Uptime = inst.Uptime
-                });
+                string host = clean;
+                try { host = new Uri(clean).Host; } catch { }
+                if (string.IsNullOrEmpty(slug)) slug = host.Replace('.', '-');
+                list.Add(new SendInstance { Url = clean, Host = host, Country = country, Slug = slug, Uptime = up });
             }
-        }
+        };
 
-        // Attempt live discovery from GitHub timvisee/send-instances (1.5s timeout)
-        try
+        foreach (string u in cfg.ManualInstances) add(u, "Manual", "", 99.0);
+        add("https://send.turingpoint.de", "Germany", "send-turingpoint-de", 99.24);
+        add("https://send.codespace.cz", "Czechia", "send-codespace-cz", 99.42);
+        add("https://upload.nolog.cz", "Czechia", "upload-nolog-cz", 99.93);
+        add("https://drop.chapril.org", "Germany", "drop-chapril-org", 99.49);
+        add("https://send.vis.ee", "Netherlands", "send-vis-ee", 99.75);
+
+        if (includeGitHub)
         {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://raw.githubusercontent.com/timvisee/send-instances/master/README.md");
-            req.Method = "GET";
-            req.Timeout = 1500;
-            req.ReadWriteTimeout = 1500;
-            req.UserAgent = "ffsend-gui";
-
-            using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+            try
             {
-                string md = sr.ReadToEnd();
-                string pattern = @"<img[^>]+>\s*(?<url>https?://[^\s\|]+)\s*\|[^\|]+\|[^\|]+\|[^\|]+\|[^\|]*\|\s*(?<country>[^\|]+)\|.*?api%2F(?<slug>[^%]+)%2Fuptime\.json";
-                MatchCollection matches = Regex.Matches(md, pattern);
-
-                foreach (Match m in matches)
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://raw.githubusercontent.com/timvisee/send-instances/master/README.md");
+                req.Timeout = 1500;
+                req.UserAgent = "ffsend-gui";
+                using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(res.GetResponseStream()))
                 {
-                    string url = m.Groups["url"].Value.Trim().TrimEnd('/');
-                    string country = m.Groups["country"].Value.Trim();
-                    string slug = m.Groups["slug"].Value.Trim();
-
-                    if (seenUrls.Add(url))
+                    string md = sr.ReadToEnd();
+                    MatchCollection mc = Regex.Matches(md, @"<img[^>]+>\s*(?<url>https?://[^\s\|]+)\s*\|[^\|]+\|[^\|]+\|[^\|]+\|[^\|]*\|\s*(?<country>[^\|]+)\|.*?api%2F(?<slug>[^%]+)%2Fuptime\.json");
+                    foreach (Match m in mc)
                     {
-                        string host = url;
-                        try { host = new Uri(url).Host; } catch { }
-
-                        list.Add(new SendInstance
-                        {
-                            Url = url,
-                            Host = host,
-                            Country = country,
-                            Slug = slug
-                        });
+                        add(m.Groups["url"].Value, m.Groups["country"].Value.Trim(), m.Groups["slug"].Value.Trim(), 99.0);
                     }
                 }
             }
+            catch { }
         }
-        catch { }
-
         return list;
     }
 
-    private List<SendInstance> EvaluateInstances(List<SendInstance> candidates, long totalInputSize)
+    private List<SendInstance> EvaluateInstances(List<SendInstance> candidates, long totalSize)
     {
         try
         {
@@ -312,321 +726,314 @@ public class UploadForm : Form
         }
         catch { }
 
-        CountdownEvent cde = new CountdownEvent(candidates.Count * 2);
-
-        foreach (var candidate in candidates)
+        if (!cfg.CheckPing)
         {
-            var item = candidate;
-
-            // 1. Probe /config and measure ping
-            ThreadPool.QueueUserWorkItem(s =>
+            foreach (SendInstance inst in candidates)
             {
-                Stopwatch sw = Stopwatch.StartNew();
-                try
+                if (isCancelled) break;
+                if (ProbeConfig(inst))
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(item.Url + "/config");
-                    req.Method = "GET";
-                    req.Timeout = 2000;
-                    req.ReadWriteTimeout = 2000;
-                    req.UserAgent = "ffsend-gui";
-
-                    using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
-                    {
-                        sw.Stop();
-                        item.PingMs = sw.ElapsedMilliseconds;
-
-                        if (res.StatusCode == HttpStatusCode.OK)
-                        {
-                            using (StreamReader sr = new StreamReader(res.GetResponseStream()))
-                            {
-                                string json = sr.ReadToEnd();
-                                Match mDown = Regex.Match(json, @"""MAX_DOWNLOADS""\s*:\s*(\d+)");
-                                if (mDown.Success) item.MaxDownloads = int.Parse(mDown.Groups[1].Value);
-
-                                Match mExp = Regex.Match(json, @"""MAX_EXPIRE_SECONDS""\s*:\s*(\d+)");
-                                if (mExp.Success) item.MaxExpireSec = long.Parse(mExp.Groups[1].Value);
-
-                                Match mSize = Regex.Match(json, @"""MAX_FILE_SIZE""\s*:\s*(\d+)");
-                                if (mSize.Success) item.MaxFileSize = long.Parse(mSize.Groups[1].Value);
-
-                                item.IsAlive = true;
-                            }
-                        }
-                    }
+                    if (cfg.CheckUptime) ProbeUptime(inst);
+                    bool okSize = (totalSize <= 0 || inst.MaxFileSize <= 0 || inst.MaxFileSize >= totalSize);
+                    bool okUp = (!cfg.CheckUptime || inst.Uptime >= cfg.MinUptimePercent);
+                    if (okSize && okUp) return new List<SendInstance> { inst };
                 }
-                catch
-                {
-                    sw.Stop();
-                    item.PingMs = sw.ElapsedMilliseconds;
-                }
-                finally
-                {
-                    cde.Signal();
-                }
-            });
-
-            // 2. Fetch live Uptime from GitHub status API
-            ThreadPool.QueueUserWorkItem(s =>
-            {
-                try
-                {
-                    string uptimeUrl = "https://raw.githubusercontent.com/tdulcet/send-instances-status/HEAD/api/" + item.Slug + "/uptime.json";
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(uptimeUrl);
-                    req.Method = "GET";
-                    req.Timeout = 1800;
-                    req.ReadWriteTimeout = 1800;
-                    req.UserAgent = "ffsend-gui";
-
-                    using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
-                    using (StreamReader sr = new StreamReader(res.GetResponseStream()))
-                    {
-                        string json = sr.ReadToEnd();
-                        Match mVal = Regex.Match(json, @"""message""\s*:\s*""([\d\.]+)%""");
-                        if (mVal.Success)
-                        {
-                            double up;
-                            if (double.TryParse(mVal.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out up))
-                            {
-                                item.Uptime = up;
-                            }
-                        }
-
-                        Match mCol = Regex.Match(json, @"""color""\s*:\s*""([^""]+)""");
-                        if (mCol.Success && mCol.Groups[1].Value == "red")
-                        {
-                            item.Uptime = 30.0; // Penalty for red/degraded status
-                        }
-                    }
-                }
-                catch { }
-                finally
-                {
-                    cde.Signal();
-                }
-            });
+            }
+            return new List<SendInstance>();
         }
 
-        cde.Wait(2200);
+        int totalTasks = candidates.Count * (cfg.CheckUptime ? 2 : 1);
+        int remaining = totalTasks;
+        int aliveEligible = 0;
 
-        List<SendInstance> eligible = new List<SendInstance>();
-        foreach (var c in candidates)
+        foreach (SendInstance c in candidates)
         {
-            // Must be responsive, uptime >= 80%, and able to hold the uncompressed file size
-            if (c.IsAlive && c.Uptime >= 80.0)
+            SendInstance item = c;
+            ThreadPool.QueueUserWorkItem(s =>
             {
-                if (totalInputSize <= 0 || c.MaxFileSize <= 0 || c.MaxFileSize >= totalInputSize)
+                try
                 {
-                    eligible.Add(c);
+                    if (ProbeConfig(item))
+                    {
+                        bool okSize = (totalSize <= 0 || item.MaxFileSize <= 0 || item.MaxFileSize >= totalSize);
+                        bool okUp = (!cfg.CheckUptime || item.Uptime >= cfg.MinUptimePercent);
+                        if (okSize && okUp) Interlocked.Increment(ref aliveEligible);
+                    }
                 }
+                finally { Interlocked.Decrement(ref remaining); }
+            });
+            if (cfg.CheckUptime)
+            {
+                ThreadPool.QueueUserWorkItem(s =>
+                {
+                    try { ProbeUptime(item); }
+                    finally { Interlocked.Decrement(ref remaining); }
+                });
             }
         }
 
-        // Sort by lowest ping (nearest geographical distance and highest network responsiveness)
-        eligible.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
+        Stopwatch sw = Stopwatch.StartNew();
+        long firstAliveMs = -1;
+        while (!isCancelled)
+        {
+            if (Volatile.Read(ref remaining) <= 0) break;
+            if (Volatile.Read(ref aliveEligible) > 0)
+            {
+                if (firstAliveMs < 0) firstAliveMs = sw.ElapsedMilliseconds;
+                if (sw.ElapsedMilliseconds - firstAliveMs >= 180) break;
+            }
+            if (sw.ElapsedMilliseconds >= 1800) break;
+            Thread.Sleep(20);
+        }
 
-        return eligible;
+        List<SendInstance> result = new List<SendInstance>();
+        foreach (SendInstance c in candidates)
+        {
+            if (c.IsAlive && (!cfg.CheckUptime || c.Uptime >= cfg.MinUptimePercent))
+            {
+                if (totalSize <= 0 || c.MaxFileSize <= 0 || c.MaxFileSize >= totalSize) result.Add(c);
+            }
+        }
+        result.Sort((a, b) => a.PingMs.CompareTo(b.PingMs));
+        return result;
     }
 
-    private static void AddFolderToZip(ZipArchive archive, string folderPath, string relativePath)
+    private bool ProbeConfig(SendInstance item)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        try
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(item.Url + "/config");
+            req.Timeout = 1500;
+            req.ReadWriteTimeout = 1500;
+            req.UserAgent = "ffsend-gui";
+            using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+            {
+                sw.Stop();
+                item.PingMs = sw.ElapsedMilliseconds;
+                if (res.StatusCode == HttpStatusCode.OK)
+                {
+                    using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+                    {
+                        string json = sr.ReadToEnd();
+                        Match mDown = Regex.Match(json, @"""MAX_DOWNLOADS""\s*:\s*(\d+)");
+                        if (mDown.Success) item.MaxDownloads = int.Parse(mDown.Groups[1].Value);
+                        Match mExp = Regex.Match(json, @"""MAX_EXPIRE_SECONDS""\s*:\s*(\d+)");
+                        if (mExp.Success) item.MaxExpireSec = long.Parse(mExp.Groups[1].Value);
+                        Match mSize = Regex.Match(json, @"""MAX_FILE_SIZE""\s*:\s*(\d+)");
+                        if (mSize.Success) item.MaxFileSize = long.Parse(mSize.Groups[1].Value);
+                        item.IsAlive = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        catch { sw.Stop(); item.PingMs = sw.ElapsedMilliseconds; }
+        return false;
+    }
+
+    private void ProbeUptime(SendInstance item)
+    {
+        if (string.IsNullOrEmpty(item.Slug)) return;
+        try
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://raw.githubusercontent.com/tdulcet/send-instances-status/HEAD/api/" + item.Slug + "/uptime.json");
+            req.Timeout = 1200;
+            req.UserAgent = "ffsend-gui";
+            using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+            {
+                string json = sr.ReadToEnd();
+                Match mVal = Regex.Match(json, @"""message""\s*:\s*""([\d\.]+)%""");
+                double up;
+                if (mVal.Success && double.TryParse(mVal.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out up)) item.Uptime = up;
+                Match mCol = Regex.Match(json, @"""color""\s*:\s*""([^""]+)""");
+                if (mCol.Success && mCol.Groups[1].Value == "red") item.Uptime = 30.0;
+            }
+        }
+        catch { }
+    }
+
+    private static void AddFolderToZip(ZipArchive archive, string folderPath, string relativePath, CompressionLevel level)
     {
         DirectoryInfo di = new DirectoryInfo(folderPath);
         foreach (FileInfo file in di.GetFiles())
         {
             string entryName = Path.Combine(relativePath, file.Name).Replace('\\', '/');
-            archive.CreateEntryFromFile(file.FullName, entryName, CompressionLevel.NoCompression);
+            archive.CreateEntryFromFile(file.FullName, entryName, level);
         }
         foreach (DirectoryInfo subDir in di.GetDirectories())
         {
-            AddFolderToZip(archive, subDir.FullName, Path.Combine(relativePath, subDir.Name));
+            AddFolderToZip(archive, subDir.FullName, Path.Combine(relativePath, subDir.Name), level);
         }
+    }
+
+    private bool RunPacker(string exe, string arguments)
+    {
+        ProcessStartInfo psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            Arguments = arguments,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        uploadProcess = Process.Start(psi);
+        uploadProcess.WaitForExit();
+        int code = uploadProcess.ExitCode;
+        uploadProcess = null;
+        return !isCancelled && code == 0;
     }
 
     private void DoUpload()
     {
-        string tempZipPath = null;
-        string activeServerHost = "";
-
+        string tempPath = null;
+        string activeHost = "";
         try
         {
-            // 1. Calculate uncompressed size (since ZIP uses NoCompression, this is accurate)
-            long totalInputSize = CalculateTotalInputSize();
-
-            if (!this.IsDisposed)
+            string ffsendExe = ToolFinder.ResolveFfsend(cfg);
+            if (ffsendExe == null)
             {
-                this.BeginInvoke((Action)(() =>
-                {
-                    lblStatus.Text = "Sprawdzanie serwerów z GitHub (uptime i ping)...";
-                }));
-            }
-
-            // 2. Discover instances from GitHub + built-in fallback
-            List<SendInstance> candidates = DiscoverInstances();
-
-            if (isCancelled) return;
-
-            // 3. Evaluate connection, limits, uptime, and ping
-            List<SendInstance> eligibleServers = EvaluateInstances(candidates, totalInputSize);
-
-            if (isCancelled) return;
-
-            if (eligibleServers.Count == 0)
-            {
-                // Check if any server was alive but the file was too large
-                long maxFoundLimit = 0;
-                bool anyAlive = false;
-                foreach (var c in candidates)
-                {
-                    if (c.IsAlive)
-                    {
-                        anyAlive = true;
-                        if (c.MaxFileSize > maxFoundLimit) maxFoundLimit = c.MaxFileSize;
-                    }
-                }
-
-                if (!this.IsDisposed)
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (anyAlive && totalInputSize > maxFoundLimit && maxFoundLimit > 0)
-                        {
-                            lblStatus.Text = string.Format("Błąd: Rozmiar ({0}) przekracza limit największego serwera ({1}).",
-                                FormatBytes(totalInputSize), FormatBytes(maxFoundLimit));
-                        }
-                        else
-                        {
-                            lblStatus.Text = "Błąd: Brak połączenia z serwerami Send (sprawdź internet).";
-                        }
-                        lblStatus.ForeColor = Color.Red;
-                        progressBar.Visible = false;
-                        btnClose.Text = "Zamknij";
-                    }));
-                }
+                FinishUi(false, "", -1, "Nie znaleziono ffsend.exe", "Ustaw ścieżkę w Ustawieniach lub dodaj ffsend.exe do PATH.");
                 return;
             }
 
-            SendInstance bestServer = eligibleServers[0];
-            activeServerHost = bestServer.Host;
+            long totalSize = CalculateTotalSize();
+            SetStatus(cfg.CheckPing ? "Szybki test serwerów Send (ping)..." : "Sprawdzanie połączenia...");
 
-            // 4. Compression (only runs after size and server are confirmed)
-            string targetFileToUpload;
-            bool needZip = (fileArgs.Length > 1) || (fileArgs.Length == 1 && Directory.Exists(fileArgs[0]));
+            List<SendInstance> candidates = DiscoverInstances(false);
+            if (isCancelled) return;
+            List<SendInstance> eligible = EvaluateInstances(candidates, totalSize);
+            if (isCancelled) return;
 
-            if (needZip)
+            if (eligible.Count == 0 && cfg.UseGitHubDiscovery)
             {
-                if (!this.IsDisposed)
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        lblStatus.Text = string.Format("{0} (ping: {1} ms • Uptime: {2:0.0}%) • Pakowanie ZIP...",
-                            bestServer.Host, bestServer.PingMs, bestServer.Uptime);
-                    }));
-                }
+                SetStatus("Szukanie zapasowych serwerów na GitHub...");
+                candidates = DiscoverInstances(true);
+                if (isCancelled) return;
+                eligible = EvaluateInstances(candidates, totalSize);
+                if (isCancelled) return;
+            }
 
-                string zipName;
-                if (fileArgs.Length == 1)
+            if (eligible.Count == 0)
+            {
+                FinishUi(false, "", -1, "Brak połączenia z serwerami Send", "Sprawdź internet lub listę instancji w Ustawieniach.");
+                return;
+            }
+
+            SendInstance best = eligible[0];
+            string targetFile;
+            bool needArchive = (fileArgs.Length > 1) || (fileArgs.Length == 1 && Directory.Exists(fileArgs[0]));
+
+            if (needArchive)
+            {
+                string fmt = cfg.ArchiveFormat;
+                int lvl = cfg.GetCompressionLevelInt();
+                string archiveName = GetInitialTitle();
+                tempPath = Path.Combine(Path.GetTempPath(), archiveName);
+                if (File.Exists(tempPath)) { try { File.Delete(tempPath); } catch { } }
+
+                SetStatus(string.Format("{0} ({1} ms) • Pakowanie {2}...", best.Host, best.PingMs, fmt.ToUpperInvariant()));
+
+                bool ok = false;
+                if (fmt == "7z")
                 {
-                    zipName = Path.GetFileName(fileArgs[0].TrimEnd('\\', '/')) + ".zip";
+                    string z7 = ToolFinder.Resolve7z(cfg);
+                    if (z7 == null) { FinishUi(false, "", -1, "Brak 7z.exe", "Zainstaluj 7-Zip lub ustaw ścieżkę w Ustawieniach."); return; }
+                    StringBuilder sb = new StringBuilder(string.Format("a -t7z -mx={0} -y \"{1}\"", lvl, tempPath));
+                    foreach (string it in fileArgs) sb.Append(" \"").Append(it).Append("\"");
+                    ok = RunPacker(z7, sb.ToString()) && File.Exists(tempPath);
+                }
+                else if (fmt == "tar" || fmt == "tar.gz")
+                {
+                    string tar = ToolFinder.ResolveTar();
+                    if (tar == null) { FinishUi(false, "", -1, "Brak tar.exe", "Nie znaleziono systemowego tar.exe."); return; }
+                    StringBuilder sb = new StringBuilder();
+                    if (fmt == "tar.gz") sb.Append(string.Format("-czf \"{0}\" --options gzip:compression-level={1}", tempPath, lvl <= 0 ? 1 : lvl));
+                    else sb.Append(string.Format("-cf \"{0}\"", tempPath));
+                    foreach (string it in fileArgs)
+                    {
+                        string parent = Path.GetDirectoryName(it.TrimEnd('\\', '/')) ?? ".";
+                        string name = Path.GetFileName(it.TrimEnd('\\', '/'));
+                        sb.Append(string.Format(" -C \"{0}\" \"{1}\"", parent, name));
+                    }
+                    ok = RunPacker(tar, sb.ToString()) && File.Exists(tempPath);
+                }
+                else if (lvl > 0)
+                {
+                    string z7 = ToolFinder.Resolve7z(cfg);
+                    if (z7 != null)
+                    {
+                        StringBuilder sb = new StringBuilder(string.Format("a -tzip -mx={0} -y \"{1}\"", lvl, tempPath));
+                        foreach (string it in fileArgs) sb.Append(" \"").Append(it).Append("\"");
+                        ok = RunPacker(z7, sb.ToString()) && File.Exists(tempPath);
+                    }
+                    else
+                    {
+                        string tar = ToolFinder.ResolveTar();
+                        StringBuilder sb = new StringBuilder(string.Format("-a -c -f \"{0}\"", tempPath));
+                        foreach (string it in fileArgs)
+                        {
+                            string parent = Path.GetDirectoryName(it.TrimEnd('\\', '/')) ?? ".";
+                            string name = Path.GetFileName(it.TrimEnd('\\', '/'));
+                            sb.Append(string.Format(" -C \"{0}\" \"{1}\"", parent, name));
+                        }
+                        ok = (tar != null) && RunPacker(tar, sb.ToString()) && File.Exists(tempPath);
+                    }
                 }
                 else
                 {
-                    string firstBase = Path.GetFileNameWithoutExtension(fileArgs[0]);
-                    zipName = string.Format("{0}_paczka.zip", firstBase);
-                }
-
-                tempZipPath = Path.Combine(Path.GetTempPath(), zipName);
-                if (File.Exists(tempZipPath))
-                {
-                    try { File.Delete(tempZipPath); } catch { }
-                }
-
-                using (ZipArchive archive = ZipFile.Open(tempZipPath, ZipArchiveMode.Create))
-                {
-                    foreach (string item in fileArgs)
+                    using (ZipArchive archive = ZipFile.Open(tempPath, ZipArchiveMode.Create))
                     {
-                        if (isCancelled) return;
-
-                        if (File.Exists(item))
+                        foreach (string item in fileArgs)
                         {
-                            archive.CreateEntryFromFile(item, Path.GetFileName(item), CompressionLevel.NoCompression);
-                        }
-                        else if (Directory.Exists(item))
-                        {
-                            string dirName = Path.GetFileName(item.TrimEnd('\\', '/'));
-                            AddFolderToZip(archive, item, dirName);
+                            if (File.Exists(item)) archive.CreateEntryFromFile(item, Path.GetFileName(item), CompressionLevel.NoCompression);
+                            else if (Directory.Exists(item)) AddFolderToZip(archive, item, Path.GetFileName(item.TrimEnd('\\', '/')), CompressionLevel.NoCompression);
                         }
                     }
+                    ok = File.Exists(tempPath);
                 }
 
-                targetFileToUpload = tempZipPath;
-
-                if (!this.IsDisposed)
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        lblTitle.Text = zipName;
-                    }));
-                }
+                if (!ok) { FinishUi(false, "", -1, "Błąd pakowania", "Nie udało się utworzyć archiwum."); return; }
+                targetFile = tempPath;
             }
             else
             {
-                targetFileToUpload = fileArgs[0];
+                targetFile = fileArgs[0];
             }
 
             if (isCancelled) return;
 
-            // 5. Upload with automatic fallback to backup instances
-            int finalExitCode = -1;
-            string finalStdout = "";
-            string finalStderr = "";
-
-            for (int i = 0; i < eligibleServers.Count; i++)
+            int finalCode = -1;
+            string lastErr = "";
+            for (int i = 0; i < eligible.Count; i++)
             {
                 if (isCancelled) return;
+                SendInstance cur = eligible[i];
+                activeHost = cur.Host;
 
-                SendInstance current = eligibleServers[i];
-                activeServerHost = current.Host;
+                int dl = Math.Min(cfg.DownloadLimit, cur.MaxDownloads > 0 ? cur.MaxDownloads : cfg.DownloadLimit);
+                long desiredExp = (long)cfg.ExpiryDays * 86400L;
+                long effExp = (cur.MaxExpireSec > 0 && cur.MaxExpireSec < desiredExp) ? cur.MaxExpireSec : desiredExp;
+                string expArg = (effExp >= 86400) ? (effExp / 86400) + "d" : Math.Max(1, effExp / 3600) + "h";
 
-                if (!this.IsDisposed)
+                SetStatus(string.Format("{0} ({1} ms) • Szyfrowanie i wysyłanie...", cur.Host, cur.PingMs));
+                SetMarquee(true);
+
+                ProcessStartInfo psi = new ProcessStartInfo
                 {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (i > 0)
-                        {
-                            lblStatus.Text = string.Format("Zapasowy: {0} ({1} ms • Uptime: {2:0.0}%) • Wysyłanie...",
-                                current.Host, current.PingMs, current.Uptime);
-                        }
-                        else
-                        {
-                            lblStatus.Text = string.Format("{0} ({1} ms • {2}) • Szyfrowanie i wysyłanie...",
-                                current.Host, current.PingMs, current.Country);
-                        }
-                        progressBar.Style = ProgressBarStyle.Marquee;
-                    }));
-                }
+                    FileName = ffsendExe,
+                    Arguments = string.Format("upload --host \"{0}\" -f -d {1} -e {2} -c -y \"{3}\"", cur.Url, dl, expArg, targetFile),
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
 
-                int targetDownloads = Math.Min(10, current.MaxDownloads > 0 ? current.MaxDownloads : 10);
-                long desiredExpireSec = 2L * 86400L;
-                long effectiveExpireSec = (current.MaxExpireSec > 0 && current.MaxExpireSec < desiredExpireSec)
-                    ? current.MaxExpireSec
-                    : desiredExpireSec;
-                string expireParam = (effectiveExpireSec >= 86400) ? (effectiveExpireSec / 86400) + "d" : (effectiveExpireSec / 3600) + "h";
-
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = @"C:\bin\ffsend.exe";
-                psi.Arguments = string.Format("upload --host \"{0}\" -f -d {1} -e {2} -c -y \"{3}\"",
-                    current.Url, targetDownloads, expireParam, targetFileToUpload);
-                psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.CreateNoWindow = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-
-                uploadProcess = new Process();
-                uploadProcess.StartInfo = psi;
+                uploadProcess = new Process { StartInfo = psi };
                 uploadProcess.Start();
 
                 StringBuilder sbErr = new StringBuilder();
-
                 Thread errThread = new Thread(() =>
                 {
                     try
@@ -644,19 +1051,10 @@ public class UploadForm : Form
                                         string line = lineBuf.ToString();
                                         lineBuf.Length = 0;
                                         sbErr.AppendLine(line);
-                                        ParseAndReportProgress(current.Host, line);
+                                        ReportProgress(cur.Host, line);
                                     }
                                 }
-                                else
-                                {
-                                    lineBuf.Append((char)c);
-                                }
-                            }
-                            if (lineBuf.Length > 0)
-                            {
-                                string line = lineBuf.ToString();
-                                sbErr.AppendLine(line);
-                                ParseAndReportProgress(current.Host, line);
+                                else lineBuf.Append((char)c);
                             }
                         }
                     }
@@ -668,172 +1066,93 @@ public class UploadForm : Form
                 string stdout = uploadProcess.StandardOutput.ReadToEnd();
                 uploadProcess.WaitForExit();
                 errThread.Join(2000);
+                finalCode = uploadProcess.ExitCode;
+                lastErr = sbErr.ToString();
 
-                finalExitCode = uploadProcess.ExitCode;
-                finalStdout = stdout;
-                finalStderr = sbErr.ToString();
-
-                string extractedUrl = ExtractShareUrl(stdout);
-                if (finalExitCode == 0 && !string.IsNullOrEmpty(extractedUrl))
+                foreach (string l in stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                 {
-                    shareUrl = extractedUrl;
-                    break;
-                }
-
-                // If failed, notify about fallback
-                if (i < eligibleServers.Count - 1)
-                {
-                    SendInstance next = eligibleServers[i + 1];
-                    if (!this.IsDisposed)
+                    string t = l.Trim();
+                    if (finalCode == 0 && (t.StartsWith("http://") || t.StartsWith("https://")))
                     {
-                        this.BeginInvoke((Action)(() =>
-                        {
-                            lblStatus.Text = string.Format("Błąd na {0}! Przełączanie na: {1} ({2} ms)...",
-                                current.Host, next.Host, next.PingMs);
-                        }));
+                        shareUrl = t;
+                        break;
                     }
-                    Thread.Sleep(500);
                 }
+                if (!string.IsNullOrEmpty(shareUrl)) break;
             }
 
-            if (!this.IsDisposed)
+            if (!string.IsNullOrEmpty(shareUrl))
             {
-                this.BeginInvoke((Action)(() => OnUploadCompleted(activeServerHost, finalExitCode, finalStdout, finalStderr)));
+                FinishUi(true, activeHost, 0, string.Format("✓ Wysłano na {0}! Link skopiowany do schowka.", activeHost), shareUrl);
+            }
+            else
+            {
+                FinishUi(false, activeHost, finalCode, string.Format("Błąd wysyłania (kod {0})", finalCode), lastErr.Trim());
             }
         }
         catch (Exception ex)
         {
-            if (!this.IsDisposed)
-            {
-                this.BeginInvoke((Action)(() => OnUploadCompleted(activeServerHost, -99, "", ex.Message)));
-            }
+            FinishUi(false, activeHost, -99, "Nieoczekiwany błąd", ex.Message);
         }
         finally
         {
-            if (!string.IsNullOrEmpty(tempZipPath) && File.Exists(tempZipPath))
-            {
-                try { File.Delete(tempZipPath); } catch { }
-            }
+            if (!string.IsNullOrEmpty(tempPath) && File.Exists(tempPath)) { try { File.Delete(tempPath); } catch { } }
         }
     }
 
-    private static string ExtractShareUrl(string stdout)
-    {
-        if (string.IsNullOrEmpty(stdout)) return null;
-        string[] lines = stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        foreach (string l in lines)
-        {
-            string t = l.Trim();
-            if (t.StartsWith("http://") || t.StartsWith("https://"))
-            {
-                return t;
-            }
-        }
-        return null;
-    }
-
-    private void ParseAndReportProgress(string hostName, string line)
+    private void ReportProgress(string host, string line)
     {
         Match m = Regex.Match(line, @"Encrypt & Upload\s+(?<up>[^/]+?)\s*/\s*(?<total>[^\[]+?)\s*\[.*?\]\s*(?<pct>[\d\.]+)\s*%(?:\s+(?<speed>[0-9\.]+\s+[A-Za-z/]+))?(?:\s+(?<eta>[0-9]+[a-z]+))?");
-        if (m.Success)
+        double pct;
+        if (m.Success && double.TryParse(m.Groups["pct"].Value.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out pct))
         {
-            string up = m.Groups["up"].Value.Trim();
-            string total = m.Groups["total"].Value.Trim();
-            string pctStr = m.Groups["pct"].Value.Trim();
-            string speed = m.Groups["speed"].Value.Trim();
-            string eta = m.Groups["eta"].Value.Trim();
-
-            double pct;
-            if (double.TryParse(pctStr, NumberStyles.Any, CultureInfo.InvariantCulture, out pct))
+            int intPct = (int)Math.Min(100, Math.Max(0, Math.Round(pct)));
+            string txt = string.Format("{0} • {1} / {2} ({3}%)", host, m.Groups["up"].Value.Trim(), m.Groups["total"].Value.Trim(), intPct);
+            if (!string.IsNullOrEmpty(m.Groups["speed"].Value.Trim())) txt += " • " + m.Groups["speed"].Value.Trim();
+            if (!string.IsNullOrEmpty(m.Groups["eta"].Value.Trim())) txt += " • ok. " + m.Groups["eta"].Value.Trim();
+            SafeUi(() =>
             {
-                int intPct = (int)Math.Min(100, Math.Max(0, Math.Round(pct)));
-
-                string statusText = string.Format("{0} • {1} / {2} ({3}%)", hostName, up, total, intPct);
-                if (!string.IsNullOrEmpty(speed))
-                {
-                    statusText += " • " + speed;
-                }
-                if (!string.IsNullOrEmpty(eta))
-                {
-                    statusText += " • ok. " + eta;
-                }
-
-                if (!this.IsDisposed)
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (progressBar.Style != ProgressBarStyle.Blocks)
-                        {
-                            progressBar.Style = ProgressBarStyle.Blocks;
-                        }
-                        progressBar.Value = intPct;
-                        lblStatus.Text = statusText;
-                    }));
-                }
-            }
+                progressBar.Style = ProgressBarStyle.Blocks;
+                progressBar.Value = intPct;
+                lblStatus.Text = txt;
+            });
         }
     }
 
-    private void OnUploadCompleted(string hostName, int exitCode, string stdout, string stderr)
-    {
-        if (exitCode == 0 && !string.IsNullOrEmpty(shareUrl))
-        {
-            for (int i = 0; i < 10; i++)
-            {
-                try
-                {
-                    Clipboard.SetDataObject(shareUrl, true, 5, 50);
-                    break;
-                }
-                catch { Thread.Sleep(50); }
-            }
-            txtLink.Text = shareUrl;
+    private void SetStatus(string text) { SafeUi(() => lblStatus.Text = text); }
+    private void SetMarquee(bool on) { SafeUi(() => progressBar.Style = on ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks); }
 
-            lblStatus.Text = string.Format("✓ Wysłano na {0}! Link skopiowany do schowka.", hostName);
-            lblStatus.ForeColor = Color.FromArgb(0, 140, 60);
-            progressBar.Style = ProgressBarStyle.Blocks;
-            progressBar.Value = 100;
+    private void FinishUi(bool ok, string host, int code, string status, string linkOrErr)
+    {
+        SafeUi(() =>
+        {
+            if (ok && !string.IsNullOrEmpty(linkOrErr))
+            {
+                for (int i = 0; i < 10; i++)
+                {
+                    try { Clipboard.SetDataObject(linkOrErr, true, 5, 50); break; }
+                    catch { Thread.Sleep(50); }
+                }
+                lblStatus.ForeColor = isDark ? Color.FromArgb(76, 209, 118) : Color.FromArgb(0, 140, 60);
+                if (cfg.AutoCloseMs > 0) autoCloseTimer.Start();
+            }
+            else
+            {
+                lblStatus.ForeColor = isDark ? Color.FromArgb(255, 105, 105) : Color.FromArgb(200, 30, 30);
+            }
+            lblStatus.Text = status;
             progressBar.Visible = false;
+            txtLink.Text = linkOrErr;
             txtLink.Visible = true;
             btnClose.Text = "Zamknij";
-
-            autoCloseTimer.Start();
-        }
-        else
-        {
-            lblStatus.Text = string.Format("Błąd wysyłania (kod {0})", exitCode);
-            lblStatus.ForeColor = Color.Red;
-            progressBar.Visible = false;
-            txtLink.Visible = true;
-            txtLink.Text = (!string.IsNullOrEmpty(stderr) ? stderr : stdout).Trim();
-            btnClose.Text = "Zamknij";
-        }
+        });
     }
 
-    private void BtnClose_Click(object sender, EventArgs e)
+    private void SafeUi(Action a)
     {
-        isCancelled = true;
-        try
+        if (!this.IsDisposed && this.IsHandleCreated)
         {
-            if (uploadProcess != null && !uploadProcess.HasExited)
-            {
-                uploadProcess.Kill();
-            }
+            try { this.BeginInvoke(a); } catch { }
         }
-        catch { }
-        this.Close();
-    }
-
-    private void UploadForm_FormClosing(object sender, FormClosingEventArgs e)
-    {
-        isCancelled = true;
-        try
-        {
-            if (uploadProcess != null && !uploadProcess.HasExited)
-            {
-                uploadProcess.Kill();
-            }
-        }
-        catch { }
     }
 }

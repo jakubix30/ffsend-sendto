@@ -2,11 +2,11 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.3.0
+// @version         0.4.0
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lshlwapi -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lwinhttp -lcomctl32 -luuid
+// @compilerOptions -lshlwapi -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lwinhttp -lcomctl32 -luuid -ldwmapi -luxtheme
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -104,6 +104,19 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 - autoCloseMs: 1500
   $name: Auto-close delay (ms)
   $description: Milliseconds before the dialog closes automatically after a successful upload (0 = keep open).
+- theme: system
+  $name: Dialog theme
+  $description: Choose light, dark, or follow Windows system theme for the upload progress dialog.
+  $options:
+  - system: System (follow Windows theme)
+  - light: Light
+  - dark: Dark
+- dpiScalePercent: 0
+  $name: Dialog DPI scale (%)
+  $description: 0 = automatic system DPI. Or set manually (e.g. 100, 125, 150, 175, 200) to resize the dialog window and controls.
+- fontSize: 9
+  $name: Dialog font size (pt)
+  $description: Base font size in points (7 - 18). Automatically scaled with the dialog DPI.
 */
 // ==/WindhawkModSettings==
 
@@ -111,12 +124,14 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <exdisp.h>
 #include <servprov.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
+#include <uxtheme.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -160,6 +175,12 @@ enum class ArchiveFormat {
     SevenZip
 };
 
+enum class DialogTheme {
+    System,
+    Light,
+    Dark
+};
+
 struct Settings {
     std::wstring ffsendPath = L"ffsend.exe";
     std::wstring menuText = L"Send (ffsend)";
@@ -175,6 +196,9 @@ struct Settings {
     std::vector<std::wstring> manualInstances;
     bool useGitHubDiscovery = true;
     int autoCloseMs = 1500;
+    DialogTheme theme = DialogTheme::System;
+    int dpiScalePercent = 0; // 0 = auto system DPI
+    int fontSize = 9;
 };
 
 Settings g_settings;
@@ -257,6 +281,23 @@ void LoadSettings() {
     s.autoCloseMs = Wh_GetIntSetting(L"autoCloseMs");
     if (s.autoCloseMs < 0) s.autoCloseMs = 0;
     if (s.autoCloseMs > 60000) s.autoCloseMs = 60000;
+
+    std::wstring themeStr = GetStringSettingSafe(L"theme");
+    if (_wcsicmp(themeStr.c_str(), L"dark") == 0) {
+        s.theme = DialogTheme::Dark;
+    } else if (_wcsicmp(themeStr.c_str(), L"light") == 0) {
+        s.theme = DialogTheme::Light;
+    } else {
+        s.theme = DialogTheme::System;
+    }
+
+    s.dpiScalePercent = Wh_GetIntSetting(L"dpiScalePercent");
+    if (s.dpiScalePercent < 0) s.dpiScalePercent = 0;
+    if (s.dpiScalePercent > 300) s.dpiScalePercent = 300;
+
+    s.fontSize = Wh_GetIntSetting(L"fontSize");
+    if (s.fontSize < 7) s.fontSize = 9;
+    if (s.fontSize > 24) s.fontSize = 24;
 
     std::lock_guard<std::mutex> lock(g_settingsMutex);
     g_settings = std::move(s);
@@ -1739,7 +1780,11 @@ struct UploadDialogState {
     HWND hIconCtrl = nullptr;
     HFONT hFontRegular = nullptr;
     HFONT hFontBold = nullptr;
+    HBRUSH hBgBrush = nullptr;
+    HBRUSH hEditBrush = nullptr;
     HICON hDialogIcon = nullptr;
+    bool isDark = false;
+    double dpiScale = 1.0;
     bool isMarquee = true;
     bool isError = false;
     bool isSuccess = false;
@@ -2163,6 +2208,42 @@ void RunUploadWorker(UploadDialogState* st) {
     }
 }
 
+bool IsSystemDarkMode() {
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &val,
+            &sz) == ERROR_SUCCESS) {
+        return val == 0;
+    }
+    return false;
+}
+
+bool ShouldUseDarkMode(DialogTheme theme) {
+    if (theme == DialogTheme::Dark) return true;
+    if (theme == DialogTheme::Light) return false;
+    return IsSystemDarkMode();
+}
+
+int ScalePx(int px, double scale) {
+    return (int)std::round((double)px * scale);
+}
+
+double ResolveDpiScale(HWND hwnd, int dpiScalePercent) {
+    if (dpiScalePercent >= 50) {
+        return (double)dpiScalePercent / 100.0;
+    }
+    HDC hdc = GetDC(hwnd);
+    int dpiY = hdc ? GetDeviceCaps(hdc, LOGPIXELSY) : 96;
+    if (hdc) ReleaseDC(hwnd, hdc);
+    return (dpiY > 0) ? ((double)dpiY / 96.0) : 1.0;
+}
+
 LRESULT CALLBACK UploadDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* st = (UploadDialogState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
@@ -2175,20 +2256,34 @@ LRESULT CALLBACK UploadDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_CREATE: {
             st = (UploadDialogState*)((CREATESTRUCTW*)lParam)->lpCreateParams;
             st->hwnd = hwnd;
+            st->isDark = ShouldUseDarkMode(st->settings.theme);
+            st->dpiScale = ResolveDpiScale(hwnd, st->settings.dpiScalePercent);
+            double sc = st->dpiScale;
 
-            st->hFontRegular = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            // Enable DWM dark title bar when in dark mode
+            BOOL darkVal = st->isDark ? TRUE : FALSE;
+            DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkVal, sizeof(darkVal));
+
+            st->hBgBrush = CreateSolidBrush(st->isDark ? RGB(32, 32, 32) : RGB(248, 249, 250));
+            st->hEditBrush = CreateSolidBrush(st->isDark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+
+            int regH = -ScalePx((int)std::round(st->settings.fontSize * 96.0 / 72.0), sc);
+            int boldH = -ScalePx((int)std::round((st->settings.fontSize + 1.5) * 96.0 / 72.0), sc);
+
+            st->hFontRegular = CreateFontW(regH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            st->hFontBold = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            st->hFontBold = CreateFontW(boldH, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-            st->hDialogIcon = LoadAppIcon(st->settings, 32);
+            int iconSize = ScalePx(36, sc);
+            st->hDialogIcon = LoadAppIcon(st->settings, std::max(16, iconSize));
             if (st->hDialogIcon) {
                 SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)st->hDialogIcon);
                 SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)st->hDialogIcon);
             }
 
             st->hIconCtrl = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | WS_VISIBLE | SS_ICON | SS_REALSIZECONTROL,
-                16, 16, 36, 36, hwnd, (HMENU)kCtrlIcon, nullptr, nullptr);
+                ScalePx(16, sc), ScalePx(16, sc), iconSize, iconSize, hwnd, (HMENU)kCtrlIcon, nullptr, nullptr);
             if (st->hDialogIcon) {
                 SendMessageW(st->hIconCtrl, STM_SETICON, (WPARAM)st->hDialogIcon, 0);
             }
@@ -2203,46 +2298,77 @@ LRESULT CALLBACK UploadDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
 
             st->hTitle = CreateWindowExW(0, L"STATIC", titleText.c_str(), WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
-                62, 14, 422, 22, hwnd, (HMENU)kCtrlTitle, nullptr, nullptr);
+                ScalePx(62, sc), ScalePx(14, sc), ScalePx(422, sc), ScalePx(24, sc), hwnd, (HMENU)kCtrlTitle, nullptr, nullptr);
             SendMessageW(st->hTitle, WM_SETFONT, (WPARAM)st->hFontBold, TRUE);
 
             st->hStatus = CreateWindowExW(0, L"STATIC", L"Wyszukiwanie serwer\u00f3w Send...", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
-                62, 38, 422, 20, hwnd, (HMENU)kCtrlStatus, nullptr, nullptr);
+                ScalePx(62, sc), ScalePx(40, sc), ScalePx(422, sc), ScalePx(22, sc), hwnd, (HMENU)kCtrlStatus, nullptr, nullptr);
             SendMessageW(st->hStatus, WM_SETFONT, (WPARAM)st->hFontRegular, TRUE);
 
             st->hProgress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_MARQUEE,
-                16, 70, 468, 22, hwnd, (HMENU)kCtrlProgress, nullptr, nullptr);
+                ScalePx(16, sc), ScalePx(72, sc), ScalePx(468, sc), ScalePx(22, sc), hwnd, (HMENU)kCtrlProgress, nullptr, nullptr);
             SendMessageW(st->hProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             SendMessageW(st->hProgress, PBM_SETMARQUEE, TRUE, 30);
+            if (st->isDark) {
+                SendMessageW(st->hProgress, PBM_SETBKCOLOR, 0, RGB(50, 50, 50));
+                SendMessageW(st->hProgress, PBM_SETBARCOLOR, 0, RGB(10, 132, 255));
+            }
 
             st->hLink = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_READONLY,
-                16, 70, 468, 23, hwnd, (HMENU)kCtrlLink, nullptr, nullptr);
+                ScalePx(16, sc), ScalePx(72, sc), ScalePx(468, sc), ScalePx(25, sc), hwnd, (HMENU)kCtrlLink, nullptr, nullptr);
             SendMessageW(st->hLink, WM_SETFONT, (WPARAM)st->hFontRegular, TRUE);
 
             st->hCloseBtn = CreateWindowExW(0, L"BUTTON", L"Anuluj", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                394, 114, 90, 30, hwnd, (HMENU)kCtrlCloseBtn, nullptr, nullptr);
+                ScalePx(394, sc), ScalePx(114, sc), ScalePx(90, sc), ScalePx(32, sc), hwnd, (HMENU)kCtrlCloseBtn, nullptr, nullptr);
             SendMessageW(st->hCloseBtn, WM_SETFONT, (WPARAM)st->hFontRegular, TRUE);
+            if (st->isDark) {
+                SetWindowTheme(st->hCloseBtn, L"DarkMode_Explorer", nullptr);
+                SetWindowTheme(st->hLink, L"DarkMode_Explorer", nullptr);
+            }
 
             st->workerThread = std::thread(RunUploadWorker, st);
             return 0;
+        }
+        case WM_ERASEBKGND: {
+            if (st && st->hBgBrush) {
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                FillRect((HDC)wParam, &rc, st->hBgBrush);
+                return 1;
+            }
+            break;
+        }
+        case WM_CTLCOLOREDIT: {
+            if (st && st->hEditBrush) {
+                HDC hdc = (HDC)wParam;
+                SetBkColor(hdc, st->isDark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+                SetTextColor(hdc, st->isDark ? RGB(240, 240, 240) : RGB(25, 25, 25));
+                return (LRESULT)st->hEditBrush;
+            }
+            break;
         }
         case WM_CTLCOLORSTATIC: {
             if (st) {
                 HDC hdc = (HDC)wParam;
                 HWND hCtrl = (HWND)lParam;
+                if (hCtrl == st->hLink) {
+                    SetBkColor(hdc, st->isDark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+                    SetTextColor(hdc, st->isDark ? RGB(240, 240, 240) : RGB(25, 25, 25));
+                    return (LRESULT)(st->hEditBrush ? st->hEditBrush : GetSysColorBrush(COLOR_WINDOW));
+                }
                 SetBkMode(hdc, TRANSPARENT);
                 if (hCtrl == st->hStatus) {
                     if (st->isError) {
-                        SetTextColor(hdc, RGB(200, 30, 30));
+                        SetTextColor(hdc, st->isDark ? RGB(255, 105, 105) : RGB(200, 30, 30));
                     } else if (st->isSuccess) {
-                        SetTextColor(hdc, RGB(0, 140, 60));
+                        SetTextColor(hdc, st->isDark ? RGB(76, 209, 118) : RGB(0, 140, 60));
                     } else {
-                        SetTextColor(hdc, RGB(90, 90, 90));
+                        SetTextColor(hdc, st->isDark ? RGB(185, 185, 185) : RGB(90, 90, 90));
                     }
                 } else {
-                    SetTextColor(hdc, RGB(25, 25, 25));
+                    SetTextColor(hdc, st->isDark ? RGB(242, 242, 242) : RGB(25, 25, 25));
                 }
-                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+                return (LRESULT)(st->hBgBrush ? st->hBgBrush : GetSysColorBrush(COLOR_WINDOW));
             }
             break;
         }
@@ -2349,6 +2475,8 @@ LRESULT CALLBACK UploadDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
                 if (st->hFontRegular) { DeleteObject(st->hFontRegular); st->hFontRegular = nullptr; }
                 if (st->hFontBold) { DeleteObject(st->hFontBold); st->hFontBold = nullptr; }
+                if (st->hBgBrush) { DeleteObject(st->hBgBrush); st->hBgBrush = nullptr; }
+                if (st->hEditBrush) { DeleteObject(st->hEditBrush); st->hEditBrush = nullptr; }
                 if (st->hDialogIcon) { DestroyIcon(st->hDialogIcon); st->hDialogIcon = nullptr; }
             }
             PostQuitMessage(0);
@@ -2383,7 +2511,8 @@ void LaunchUploadDialogAsync(std::vector<std::wstring> paths, Settings settings)
         st->filePaths = std::move(paths);
         st->settings = std::move(settings);
 
-        RECT rc = {0, 0, 500, 160};
+        double sc = ResolveDpiScale(nullptr, st->settings.dpiScalePercent);
+        RECT rc = {0, 0, ScalePx(500, sc), ScalePx(160, sc)};
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         AdjustWindowRectEx(&rc, style, FALSE, 0);
         int w = rc.right - rc.left;
@@ -3152,7 +3281,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.3.0");
+    Wh_Log(L"Initializing ffsend-context-menu v0.4.0");
     LoadSettings();
 
     bool anyHooked = false;
