@@ -2,11 +2,11 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.1.4
+// @version         0.1.5
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lshlwapi -lole32 -lshell32 -luser32 -lgdi32 -lwinhttp -lcomctl32
+// @compilerOptions -lshlwapi -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lwinhttp -lcomctl32 -luuid
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -92,6 +92,8 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 
 #include <windows.h>
 #include <commctrl.h>
+#include <exdisp.h>
+#include <servprov.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -2129,11 +2131,16 @@ void TryInjectIntoSendToSubMenuData(const MenuContextData& dataCopy, HMENU hSubM
     HBITMAP hbmp = GetMenuIconBitmap(settings);
     UINT insertPos = FindAlphabeticalInsertPos(hSubMenu, settings.menuText);
 
+    std::wstring label = settings.menuText;
+    if (dataCopy.allPaths.size() > 1) {
+        label += L" (" + std::to_wstring(dataCopy.allPaths.size()) + L")";
+    }
+
     MENUITEMINFOW mii = {};
     mii.cbSize = sizeof(mii);
     mii.fMask = MIIM_ID | MIIM_STRING | MIIM_DATA | MIIM_STATE | (hbmp ? MIIM_BITMAP : 0);
     mii.wID = dataCopy.reservedCmdId;
-    mii.dwTypeData = (LPWSTR)settings.menuText.c_str();
+    mii.dwTypeData = (LPWSTR)label.c_str();
     mii.dwItemData = kWhSendMenuTag;
     mii.fState = MFS_ENABLED;
     mii.hbmpItem = hbmp;
@@ -2297,6 +2304,8 @@ HRESULT Common_QueryContextMenu(
     return reserved ? MAKE_HRESULT(SEVERITY_SUCCESS, 0, nextOffset) : hr;
 }
 
+std::vector<std::wstring> CaptureFilesFromShellBrowser(HWND hwnd);
+
 HRESULT Common_InvokeCommand(
     InvokeCommand_t origFn,
     IContextMenu* This,
@@ -2317,6 +2326,13 @@ HRESULT Common_InvokeCommand(
         }
 
         if (matched && !dataCopy.allPaths.empty()) {
+            // Double-check ShellBrowser selection on invoke in case multi-selection was updated
+            if (dataCopy.allPaths.size() <= 1 && pici->hwnd) {
+                auto sbFiles = CaptureFilesFromShellBrowser(pici->hwnd);
+                if (sbFiles.size() > dataCopy.allPaths.size()) {
+                    dataCopy.allPaths = std::move(sbFiles);
+                }
+            }
             LaunchUploadDialogAsync(std::move(dataCopy.allPaths), GetSettingsCopy());
             return S_OK;
         }
@@ -2494,8 +2510,114 @@ void EnsureVtableHooked(IUnknown* pUnk) {
     }
 }
 
+std::vector<std::wstring> CaptureFilesFromShellBrowser(HWND hwnd) {
+    std::vector<std::wstring> files;
+    if (!hwnd) return files;
+
+    HWND rootHwnd = GetAncestor(hwnd, GA_ROOT);
+    if (!rootHwnd) rootHwnd = hwnd;
+
+    IShellWindows* psw = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&psw))) || !psw) {
+        return files;
+    }
+
+    long count = 0;
+    psw->get_Count(&count);
+
+    // Helper lambda to extract CF_HDROP from an IShellBrowser
+    auto tryExtractFromBrowser = [&](IShellBrowser* psb) -> bool {
+        if (!psb) return false;
+        IShellView* psv = nullptr;
+        if (FAILED(psb->QueryActiveShellView(&psv)) || !psv) return false;
+        IDataObject* pdo = nullptr;
+        bool gotAny = false;
+        if (SUCCEEDED(psv->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&pdo))) && pdo) {
+            FORMATETC fmt = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM stg = {};
+            if (SUCCEEDED(pdo->GetData(&fmt, &stg)) && stg.hGlobal) {
+                HDROP hDrop = (HDROP)stg.hGlobal;
+                UINT nFiles = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < nFiles; ++i) {
+                    UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                    if (len > 0) {
+                        std::wstring path(len + 1, L'\0');
+                        DragQueryFileW(hDrop, i, path.data(), len + 1);
+                        path.resize(len);
+                        if (!path.empty()) {
+                            files.push_back(std::move(path));
+                            gotAny = true;
+                        }
+                    }
+                }
+                ReleaseStgMedium(&stg);
+            }
+            pdo->Release();
+        }
+        psv->Release();
+        return gotAny;
+    };
+
+    // Match active Explorer window matching rootHwnd (including Windows 11 tabbed windows)
+    for (long i = 0; i < count && files.empty(); ++i) {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_I4;
+        v.lVal = i;
+        IDispatch* pDisp = nullptr;
+        if (SUCCEEDED(psw->Item(v, &pDisp)) && pDisp) {
+            IWebBrowserApp* pwba = nullptr;
+            if (SUCCEEDED(pDisp->QueryInterface(IID_PPV_ARGS(&pwba))) && pwba) {
+                SHANDLE_PTR wbHwnd = 0;
+                if (SUCCEEDED(pwba->get_HWND(&wbHwnd)) && (HWND)wbHwnd == rootHwnd) {
+                    IServiceProvider* psp = nullptr;
+                    if (SUCCEEDED(pwba->QueryInterface(IID_PPV_ARGS(&psp))) && psp) {
+                        IShellBrowser* psb = nullptr;
+                        if (SUCCEEDED(psp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&psb))) && psb) {
+                            // For Windows 11 tabs, prefer the foreground tab's ShellView
+                            tryExtractFromBrowser(psb);
+                            psb->Release();
+                        }
+                        psp->Release();
+                    }
+                }
+                pwba->Release();
+            }
+            pDisp->Release();
+        }
+        VariantClear(&v);
+    }
+
+    // Fallback: Desktop window (Progman / WorkerW)
+    if (files.empty()) {
+        wchar_t cls[64] = {};
+        GetClassNameW(rootHwnd, cls, ARRAYSIZE(cls));
+        if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0) {
+            VARIANT vEmpty = {};
+            long lHwnd = 0;
+            IDispatch* pDisp = nullptr;
+            if (SUCCEEDED(psw->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &lHwnd, SWFO_NEEDDISPATCH, &pDisp)) && pDisp) {
+                IServiceProvider* psp = nullptr;
+                if (SUCCEEDED(pDisp->QueryInterface(IID_PPV_ARGS(&psp))) && psp) {
+                    IShellBrowser* psb = nullptr;
+                    if (SUCCEEDED(psp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&psb))) && psb) {
+                        tryExtractFromBrowser(psb);
+                        psb->Release();
+                    }
+                    psp->Release();
+                }
+                pDisp->Release();
+            }
+        }
+    }
+
+    psw->Release();
+    return files;
+}
+
 void RegisterMenuContext(
     IUnknown* pUnk,
+    HWND hwnd,
     IShellFolder* psf,
     PCIDLIST_ABSOLUTE pidlFolder,
     UINT cidl,
@@ -2509,6 +2631,15 @@ void RegisterMenuContext(
 
     MenuContextData data;
     ExtractPathsFromShell(psf, pidlFolder, cidl, apidl, data);
+
+    // Windows 11 Explorer may pass only 1 item in apidl for multi-selections; query ShellBrowser for the complete selection!
+    if (data.allPaths.size() <= 1 && hwnd) {
+        auto sbFiles = CaptureFilesFromShellBrowser(hwnd);
+        if (sbFiles.size() > data.allPaths.size()) {
+            data.isBackground = false;
+            data.allPaths = std::move(sbFiles);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_menuMapMutex);
@@ -2527,7 +2658,7 @@ SHCreateDefaultContextMenu_t Storage_SHCreateDefaultContextMenu_Original = nullp
 HRESULT WINAPI SHCreateDefaultContextMenu_Hook(const DEFCONTEXTMENU* pdcm, REFIID riid, void** ppv) {
     HRESULT hr = SHCreateDefaultContextMenu_Original(pdcm, riid, ppv);
     if (SUCCEEDED(hr) && ppv && *ppv && pdcm) {
-        RegisterMenuContext((IUnknown*)*ppv, pdcm->psf, pdcm->pidlFolder, pdcm->cidl, pdcm->apidl);
+        RegisterMenuContext((IUnknown*)*ppv, pdcm->hwnd, pdcm->psf, pdcm->pidlFolder, pdcm->cidl, pdcm->apidl);
     }
     return hr;
 }
@@ -2535,7 +2666,7 @@ HRESULT WINAPI SHCreateDefaultContextMenu_Hook(const DEFCONTEXTMENU* pdcm, REFII
 HRESULT WINAPI Storage_SHCreateDefaultContextMenu_Hook(const DEFCONTEXTMENU* pdcm, REFIID riid, void** ppv) {
     HRESULT hr = Storage_SHCreateDefaultContextMenu_Original(pdcm, riid, ppv);
     if (SUCCEEDED(hr) && ppv && *ppv && pdcm) {
-        RegisterMenuContext((IUnknown*)*ppv, pdcm->psf, pdcm->pidlFolder, pdcm->cidl, pdcm->apidl);
+        RegisterMenuContext((IUnknown*)*ppv, pdcm->hwnd, pdcm->psf, pdcm->pidlFolder, pdcm->cidl, pdcm->apidl);
     }
     return hr;
 }
@@ -2552,7 +2683,7 @@ HRESULT WINAPI CDefFolderMenu_Create2_Hook(
 {
     HRESULT hr = CDefFolderMenu_Create2_Original(pidlFolder, hwnd, cidl, apidl, psf, pfn, nKeys, ahkeys, ppcm);
     if (SUCCEEDED(hr) && ppcm && *ppcm) {
-        RegisterMenuContext(*ppcm, psf, pidlFolder, cidl, apidl);
+        RegisterMenuContext(*ppcm, hwnd, psf, pidlFolder, cidl, apidl);
     }
     return hr;
 }
@@ -2563,7 +2694,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 {
     HRESULT hr = Storage_CDefFolderMenu_Create2_Original(pidlFolder, hwnd, cidl, apidl, psf, pfn, nKeys, ahkeys, ppcm);
     if (SUCCEEDED(hr) && ppcm && *ppcm) {
-        RegisterMenuContext(*ppcm, psf, pidlFolder, cidl, apidl);
+        RegisterMenuContext(*ppcm, hwnd, psf, pidlFolder, cidl, apidl);
     }
     return hr;
 }
@@ -2573,7 +2704,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.1.4");
+    Wh_Log(L"Initializing ffsend-context-menu v0.1.5");
     LoadSettings();
 
     bool anyHooked = false;
