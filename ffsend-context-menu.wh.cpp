@@ -2,7 +2,7 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.1.1
+// @version         0.1.2
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
@@ -32,6 +32,13 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
   - Automatic fallback to backup instances if the primary upload fails.
   - Copies the resulting download link straight to your clipboard and auto-closes on success.
 
+### Current Built-in / Default EU Instances
+- `https://send.turingpoint.de` — Germany (1 GB, max 5 DL, ~99.2% uptime)
+- `https://send.codespace.cz` — Czechia (10 GB, max 100 DL, ~99.4% uptime)
+- `https://upload.nolog.cz` — Czechia (5 GB, max 500 DL, ~99.9% uptime)
+- `https://drop.chapril.org` — Germany (0.8 GB, max 100 DL, ~99.5% uptime)
+- `https://send.vis.ee` — Netherlands (2.5 GB, max 20 DL, ~99.8% uptime)
+
 ### Prerequisites
 - `ffsend.exe` placed in `C:\bin\ffsend.exe` (or set a custom path in **Settings**).
 */
@@ -57,6 +64,9 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 - minUptimePercent: 80
   $name: Minimum server uptime (%)
   $description: Skip Send instances whose reported GitHub uptime is below this percentage.
+- manualInstances: "https://send.turingpoint.de;https://send.codespace.cz;https://upload.nolog.cz;https://drop.chapril.org;https://send.vis.ee"
+  $name: Manual Send instances (priority list)
+  $description: "Semicolon-separated URLs tested first. Current EU instances: send.turingpoint.de (DE, 1 GB, 5 DL) | send.codespace.cz (CZ, 10 GB, 100 DL) | upload.nolog.cz (CZ, 5 GB, 500 DL) | drop.chapril.org (DE, 0.8 GB, 100 DL) | send.vis.ee (NL, 2.5 GB, 20 DL)"
 - useGitHubDiscovery: true
   $name: Discover instances from GitHub
   $description: Dynamically fetch the latest instances list and live uptime stats from GitHub.
@@ -116,6 +126,7 @@ struct Settings {
     int downloadLimit = 10;
     int expiryDays = 2;
     int minUptimePercent = 80;
+    std::wstring manualInstances;
     bool useGitHubDiscovery = true;
     int autoCloseMs = 1500;
 };
@@ -156,6 +167,7 @@ void LoadSettings() {
     if (s.minUptimePercent < 0) s.minUptimePercent = 0;
     if (s.minUptimePercent > 100) s.minUptimePercent = 100;
 
+    s.manualInstances = GetStringSettingSafe(L"manualInstances");
     s.useGitHubDiscovery = Wh_GetIntSetting(L"useGitHubDiscovery") != 0;
 
     s.autoCloseMs = Wh_GetIntSetting(L"autoCloseMs");
@@ -961,14 +973,17 @@ std::string ExtractHostFromUrl(const std::string& url) {
     return (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
 }
 
-std::vector<SendInstance> DiscoverInstances(bool useGitHub) {
+std::vector<SendInstance> DiscoverInstances(const std::wstring& manualListW, bool useGitHub) {
     std::vector<SendInstance> list;
     std::unordered_set<std::string> seen;
 
     auto addInst = [&](const std::string& url, const std::string& country, const std::string& slug, double defaultUptime) {
-        std::string clean = url;
+        std::string clean = TrimA(url);
         while (!clean.empty() && clean.back() == '/') clean.pop_back();
         if (clean.empty()) return;
+        if (clean.rfind("http://", 0) != 0 && clean.rfind("https://", 0) != 0) {
+            clean = "https://" + clean;
+        }
         if (seen.insert(clean).second) {
             SendInstance inst;
             inst.url = clean;
@@ -980,7 +995,27 @@ std::vector<SendInstance> DiscoverInstances(bool useGitHub) {
         }
     };
 
-    // Proven EU defaults closest to Poland
+    // 1. User-configured manual instances (highest priority)
+    if (!manualListW.empty()) {
+        std::string manualUtf8 = WideToUtf8(manualListW);
+        size_t pos = 0;
+        while (pos < manualUtf8.size()) {
+            size_t sep = manualUtf8.find_first_of(";,\r\n", pos);
+            std::string entry = TrimA((sep == std::string::npos) ? manualUtf8.substr(pos) : manualUtf8.substr(pos, sep - pos));
+            if (!entry.empty() && entry[0] != '#') {
+                std::string host = ExtractHostFromUrl(entry);
+                std::string slug = host;
+                for (char& ch : slug) {
+                    if (ch == '.') ch = '-';
+                }
+                addInst(entry, "Manual", slug, 99.0);
+            }
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+    }
+
+    // 2. Proven EU defaults closest to Poland
     addInst("https://send.turingpoint.de", "Germany", "send-turingpoint-de", 99.24);
     addInst("https://send.codespace.cz", "Czechia", "send-codespace-cz", 99.42);
     addInst("https://upload.nolog.cz", "Czechia", "upload-nolog-cz", 99.93);
@@ -1273,7 +1308,7 @@ void RunUploadWorker(UploadDialogState* st) {
             ? L"Sprawdzanie serwer\u00f3w z GitHub (uptime i ping)..."
             : L"Sprawdzanie po\u0142\u0105czenia i pingu serwer\u00f3w Send...");
 
-        auto candidates = DiscoverInstances(st->settings.useGitHubDiscovery);
+        auto candidates = DiscoverInstances(st->settings.manualInstances, st->settings.useGitHubDiscovery);
         if (st->cancelled.load()) return;
 
         auto eligible = EvaluateInstances(candidates, totalInputSize, st->settings.minUptimePercent, st->settings.useGitHubDiscovery, st->cancelled);
@@ -1933,29 +1968,12 @@ UINT FindAlphabeticalInsertPos(HMENU hSubMenu, const std::wstring& itemText) {
     return (UINT)(count > 0 ? count : 0);
 }
 
-void TryInjectIntoSendToSubMenu(IUnknown* pThis, HMENU hSubMenu) {
-    if (!pThis || !hSubMenu || !IsMenu(hSubMenu)) return;
-
-    IContextMenu* pcmKey = nullptr;
-    if (FAILED(pThis->QueryInterface(IID_PPV_ARGS(&pcmKey))) || !pcmKey) return;
-
-    MenuContextData dataCopy;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(g_menuMapMutex);
-        auto it = g_menuDataMap.find(pcmKey);
-        if (it != g_menuDataMap.end() &&
-            !it->second.isBackground &&
-            !it->second.allPaths.empty() &&
-            it->second.cmdOffsetSend != (UINT)-1 &&
-            it->second.reservedCmdId != 0) {
-            dataCopy = it->second;
-            found = true;
-        }
+void TryInjectIntoSendToSubMenuData(const MenuContextData& dataCopy, HMENU hSubMenu) {
+    if (!hSubMenu || !IsMenu(hSubMenu)) return;
+    if (dataCopy.isBackground || dataCopy.allPaths.empty() ||
+        dataCopy.cmdOffsetSend == (UINT)-1 || dataCopy.reservedCmdId == 0) {
+        return;
     }
-    pcmKey->Release();
-
-    if (!found) return;
     if (!IsSendToSubMenu(dataCopy.hMainMenu, hSubMenu)) return;
 
     // Avoid duplicate insertion
@@ -1983,6 +2001,138 @@ void TryInjectIntoSendToSubMenu(IUnknown* pThis, HMENU hSubMenu) {
     mii.hbmpItem = hbmp;
 
     InsertMenuItemW(hSubMenu, insertPos, TRUE, &mii);
+}
+
+void TryInjectIntoSendToSubMenu(IUnknown* pThis, HMENU hSubMenu) {
+    if (!pThis || !hSubMenu || !IsMenu(hSubMenu)) return;
+
+    IContextMenu* pcmKey = nullptr;
+    if (FAILED(pThis->QueryInterface(IID_PPV_ARGS(&pcmKey))) || !pcmKey) return;
+
+    MenuContextData dataCopy;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_menuMapMutex);
+        auto it = g_menuDataMap.find(pcmKey);
+        if (it != g_menuDataMap.end() &&
+            !it->second.isBackground &&
+            !it->second.allPaths.empty() &&
+            it->second.cmdOffsetSend != (UINT)-1 &&
+            it->second.reservedCmdId != 0) {
+            dataCopy = it->second;
+            found = true;
+        }
+    }
+    pcmKey->Release();
+
+    if (found) {
+        TryInjectIntoSendToSubMenuData(dataCopy, hSubMenu);
+    }
+}
+
+// Thread-local active context menu tracking during TrackPopupMenu / TrackPopupMenuEx
+struct ActiveTrackState {
+    HWND hwnd = nullptr;
+    WNDPROC origWndProc = nullptr;
+    MenuContextData data;
+    bool valid = false;
+};
+
+thread_local ActiveTrackState t_activeTrack;
+
+LRESULT CALLBACK TrackMenuSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = t_activeTrack.origWndProc;
+    LRESULT res = orig ? CallWindowProcW(orig, hwnd, uMsg, wParam, lParam) : DefWindowProcW(hwnd, uMsg, wParam, lParam);
+    if (uMsg == WM_INITMENUPOPUP && t_activeTrack.valid) {
+        TryInjectIntoSendToSubMenuData(t_activeTrack.data, (HMENU)wParam);
+    }
+    return res;
+}
+
+bool FindMenuDataByHMenu(HMENU hmenu, MenuContextData& outData) {
+    if (!hmenu) return false;
+    std::lock_guard<std::mutex> lock(g_menuMapMutex);
+    for (const auto& kv : g_menuDataMap) {
+        if (kv.second.hMainMenu == hmenu &&
+            !kv.second.isBackground &&
+            !kv.second.allPaths.empty() &&
+            kv.second.cmdOffsetSend != (UINT)-1 &&
+            kv.second.reservedCmdId != 0) {
+            outData = kv.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+using TrackPopupMenuEx_t = BOOL(WINAPI*)(HMENU hmenu, UINT uFlags, int x, int y, HWND hwnd, LPTPMPARAMS lptpm);
+TrackPopupMenuEx_t TrackPopupMenuEx_Original = nullptr;
+
+BOOL WINAPI TrackPopupMenuEx_Hook(HMENU hmenu, UINT uFlags, int x, int y, HWND hwnd, LPTPMPARAMS lptpm) {
+    MenuContextData data;
+    bool installedSubclass = false;
+    ActiveTrackState prev = t_activeTrack;
+
+    if (hwnd && IsWindow(hwnd) && FindMenuDataByHMenu(hmenu, data)) {
+        WNDPROC curProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if (curProc && curProc != TrackMenuSubclassProc) {
+            t_activeTrack.hwnd = hwnd;
+            t_activeTrack.origWndProc = curProc;
+            t_activeTrack.data = data;
+            t_activeTrack.valid = true;
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)TrackMenuSubclassProc);
+            installedSubclass = true;
+        }
+    }
+
+    BOOL result = TrackPopupMenuEx_Original(hmenu, uFlags, x, y, hwnd, lptpm);
+
+    if (installedSubclass) {
+        if (IsWindow(hwnd)) {
+            WNDPROC nowProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if (nowProc == TrackMenuSubclassProc) {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)t_activeTrack.origWndProc);
+            }
+        }
+        t_activeTrack = prev;
+    }
+
+    return result;
+}
+
+using TrackPopupMenu_t = BOOL(WINAPI*)(HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect);
+TrackPopupMenu_t TrackPopupMenu_Original = nullptr;
+
+BOOL WINAPI TrackPopupMenu_Hook(HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect) {
+    MenuContextData data;
+    bool installedSubclass = false;
+    ActiveTrackState prev = t_activeTrack;
+
+    if (hWnd && IsWindow(hWnd) && FindMenuDataByHMenu(hMenu, data)) {
+        WNDPROC curProc = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
+        if (curProc && curProc != TrackMenuSubclassProc) {
+            t_activeTrack.hwnd = hWnd;
+            t_activeTrack.origWndProc = curProc;
+            t_activeTrack.data = data;
+            t_activeTrack.valid = true;
+            SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)TrackMenuSubclassProc);
+            installedSubclass = true;
+        }
+    }
+
+    BOOL result = TrackPopupMenu_Original(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
+
+    if (installedSubclass) {
+        if (IsWindow(hWnd)) {
+            WNDPROC nowProc = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
+            if (nowProc == TrackMenuSubclassProc) {
+                SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)t_activeTrack.origWndProc);
+            }
+        }
+        t_activeTrack = prev;
+    }
+
+    return result;
 }
 
 using QueryContextMenu_t = HRESULT(STDMETHODCALLTYPE*)(
@@ -2305,10 +2455,23 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.1.1");
+    Wh_Log(L"Initializing ffsend-context-menu v0.1.2");
     LoadSettings();
 
     bool anyHooked = false;
+
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (!hUser32) hUser32 = LoadLibraryW(L"user32.dll");
+    if (hUser32) {
+        void* pTrackEx = (void*)GetProcAddress(hUser32, "TrackPopupMenuEx");
+        if (pTrackEx) {
+            Wh_SetFunctionHook(pTrackEx, (void*)TrackPopupMenuEx_Hook, (void**)&TrackPopupMenuEx_Original);
+        }
+        void* pTrack = (void*)GetProcAddress(hUser32, "TrackPopupMenu");
+        if (pTrack) {
+            Wh_SetFunctionHook(pTrack, (void*)TrackPopupMenu_Hook, (void**)&TrackPopupMenu_Original);
+        }
+    }
 
     HMODULE hShell32 = LoadLibraryW(L"shell32.dll");
     if (hShell32) {
