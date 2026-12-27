@@ -2,7 +2,7 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.1.5
+// @version         0.2.0
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
@@ -55,6 +55,15 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 - customIconPath: ""
   $name: Custom icon path (optional)
   $description: Optional full path to an .ico or .exe file for the menu/dialog icon.
+- archiveFormat: zip
+  $name: Archive format (multiple files / folders)
+  $description: Format used when bundling multiple selected files or folders. Both ZIP (Store) and TAR without compression are nearly identical in speed (disk I/O bound); TAR skips CRC32 for slightly lower CPU overhead, while ZIP works everywhere out of the box.
+  $options:
+  - zip: ZIP (universal - Windows, macOS, Android, iOS)
+  - tar: TAR (uncompressed, lowest overhead, native on Windows 10/11)
+- zipCompression: false
+  $name: Compress ZIP archive (DEFLATE)
+  $description: Only applies when Archive format is ZIP. Off = Store mode (instant, zero CPU load). On = compresses files using built-in Windows tar.exe (smaller upload, slower packing).
 - downloadLimit: 10
   $name: Default download limit
   $description: Requested download count limit (automatically clamped to each server's maximum).
@@ -138,6 +147,8 @@ struct Settings {
     std::wstring ffsendPath = L"ffsend.exe";
     std::wstring menuText = L"Send (ffsend)";
     std::wstring customIconPath;
+    bool useTarArchive = false;
+    bool zipCompression = false;
     int downloadLimit = 10;
     int expiryDays = 2;
     bool checkPing = true;
@@ -171,6 +182,10 @@ void LoadSettings() {
         s.menuText = L"Send (ffsend)";
     }
     s.customIconPath = GetStringSettingSafe(L"customIconPath");
+
+    std::wstring fmt = GetStringSettingSafe(L"archiveFormat");
+    s.useTarArchive = (_wcsicmp(fmt.c_str(), L"tar") == 0);
+    s.zipCompression = Wh_GetIntSetting(L"zipCompression") != 0;
 
     s.downloadLimit = Wh_GetIntSetting(L"downloadLimit");
     if (s.downloadLimit < 1) s.downloadLimit = 1;
@@ -883,6 +898,261 @@ private:
 };
 
 // ============================================================================
+// Pure C++ Uncompressed TAR Writer (USTAR + GNU LongLink, zero CRC32, chunked)
+// ============================================================================
+
+class UstarTarWriter {
+public:
+    bool Open(const std::wstring& path) {
+        m_file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return m_file != INVALID_HANDLE_VALUE;
+    }
+
+    bool AddFile(const std::wstring& diskPath, const std::string& entryNameUtf8, const std::atomic<bool>& cancelled) {
+        if (m_file == INVALID_HANDLE_VALUE) return false;
+        HANDLE hIn = CreateFileW(diskPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hIn == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER fileSizeLI = {};
+        if (!GetFileSizeEx(hIn, &fileSizeLI)) {
+            CloseHandle(hIn);
+            return false;
+        }
+        uint64_t fileSize = (uint64_t)fileSizeLI.QuadPart;
+
+        FILETIME ftWrite = {};
+        GetFileTime(hIn, nullptr, nullptr, &ftWrite);
+        ULARGE_INTEGER uli;
+        uli.LowPart = ftWrite.dwLowDateTime;
+        uli.HighPart = ftWrite.dwHighDateTime;
+        uint64_t unixTime = (uli.QuadPart > 116444736000000000ULL) ? ((uli.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0;
+
+        if (entryNameUtf8.size() > 100) {
+            if (!WriteLongNameHeader(entryNameUtf8)) {
+                CloseHandle(hIn);
+                return false;
+            }
+        }
+
+        uint8_t hdr[512] = {};
+        size_t nameCopyLen = std::min<size_t>(entryNameUtf8.size(), 100);
+        memcpy(hdr, entryNameUtf8.data(), nameCopyLen);
+        WriteOctal(hdr + 100, 8, 0100644);
+        WriteOctal(hdr + 108, 8, 0);
+        WriteOctal(hdr + 116, 8, 0);
+        WriteOctal(hdr + 124, 12, fileSize);
+        WriteOctal(hdr + 136, 12, unixTime);
+        hdr[156] = '0'; // regular file
+        memcpy(hdr + 257, "ustar", 5);
+        hdr[263] = '0';
+        hdr[264] = '0';
+        FinalizeChecksum(hdr);
+
+        if (!WriteAll(hdr, 512)) {
+            CloseHandle(hIn);
+            return false;
+        }
+
+        const size_t kBufSize = 1024 * 1024;
+        std::vector<uint8_t> buf(kBufSize);
+        uint64_t bytesWritten = 0;
+        DWORD readBytes = 0;
+        while (ReadFile(hIn, buf.data(), (DWORD)kBufSize, &readBytes, nullptr) && readBytes > 0) {
+            if (cancelled.load()) {
+                CloseHandle(hIn);
+                return false;
+            }
+            if (!WriteAll(buf.data(), readBytes)) {
+                CloseHandle(hIn);
+                return false;
+            }
+            bytesWritten += readBytes;
+        }
+        CloseHandle(hIn);
+
+        size_t rem = (size_t)(bytesWritten % 512);
+        if (rem != 0) {
+            uint8_t pad[512] = {};
+            if (!WriteAll(pad, 512 - rem)) return false;
+        }
+        return true;
+    }
+
+    bool AddFolderRecursive(const std::wstring& folderPath, const std::string& relPrefix, const std::atomic<bool>& cancelled) {
+        std::wstring pattern = folderPath;
+        if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+            pattern += L'\\';
+        }
+        pattern += L'*';
+
+        WIN32_FIND_DATAW fd;
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) return true;
+
+        bool ok = true;
+        do {
+            if (cancelled.load()) { ok = false; break; }
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+
+            std::wstring full = folderPath;
+            if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
+            full += fd.cFileName;
+
+            std::string entryUtf8 = relPrefix.empty()
+                ? WideToUtf8(fd.cFileName)
+                : (relPrefix + "/" + WideToUtf8(fd.cFileName));
+
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    if (!AddFolderRecursive(full, entryUtf8, cancelled)) { ok = false; break; }
+                }
+            } else {
+                if (!AddFile(full, entryUtf8, cancelled)) { ok = false; break; }
+            }
+        } while (FindNextFileW(hFind, &fd));
+
+        FindClose(hFind);
+        return ok;
+    }
+
+    bool Finalize() {
+        if (m_file == INVALID_HANDLE_VALUE) return false;
+        uint8_t eof[1024] = {};
+        bool ok = WriteAll(eof, sizeof(eof));
+        Close();
+        return ok;
+    }
+
+    void Close() {
+        if (m_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_file);
+            m_file = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    ~UstarTarWriter() { Close(); }
+
+private:
+    HANDLE m_file = INVALID_HANDLE_VALUE;
+
+    bool WriteAll(const void* data, size_t len) {
+        DWORD written = 0;
+        return WriteFile(m_file, data, (DWORD)len, &written, nullptr) && written == len;
+    }
+
+    bool WriteLongNameHeader(const std::string& longName) {
+        uint8_t hdr[512] = {};
+        memcpy(hdr, "././@LongLink", 13);
+        WriteOctal(hdr + 100, 8, 0100644);
+        WriteOctal(hdr + 108, 8, 0);
+        WriteOctal(hdr + 116, 8, 0);
+        WriteOctal(hdr + 124, 12, longName.size() + 1);
+        WriteOctal(hdr + 136, 12, 0);
+        hdr[156] = 'L';
+        memcpy(hdr + 257, "ustar  ", 7);
+        FinalizeChecksum(hdr);
+        if (!WriteAll(hdr, 512)) return false;
+
+        std::vector<uint8_t> data(longName.begin(), longName.end());
+        data.push_back(0);
+        size_t rem = data.size() % 512;
+        if (rem != 0) data.resize(data.size() + (512 - rem), 0);
+        return WriteAll(data.data(), data.size());
+    }
+
+    static void WriteOctal(uint8_t* dst, size_t width, uint64_t val) {
+        char buf[32] = {};
+        snprintf(buf, sizeof(buf), "%0*llo", (int)(width - 1), (unsigned long long)val);
+        memcpy(dst, buf, width - 1);
+        dst[width - 1] = 0;
+    }
+
+    static void FinalizeChecksum(uint8_t* hdr) {
+        memset(hdr + 148, ' ', 8);
+        unsigned int sum = 0;
+        for (int i = 0; i < 512; ++i) sum += hdr[i];
+        char buf[16] = {};
+        snprintf(buf, sizeof(buf), "%06o", sum);
+        memcpy(hdr + 148, buf, 6);
+        hdr[154] = 0;
+        hdr[155] = ' ';
+    }
+};
+
+std::wstring GetParentDirW(const std::wstring& path) {
+    std::wstring trimmed = path;
+    while (trimmed.size() > 1 && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+        trimmed.pop_back();
+    }
+    size_t pos = trimmed.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return L".";
+    if (pos == 2 && trimmed[1] == L':') return trimmed.substr(0, 3);
+    return trimmed.substr(0, pos);
+}
+
+bool CreateCompressedZipWithTarExe(
+    const std::wstring& outZipPath,
+    const std::vector<std::wstring>& items,
+    const std::atomic<bool>& cancelled,
+    std::mutex& procMutex,
+    HANDLE& hProcOut)
+{
+    wchar_t sysTar[MAX_PATH] = {};
+    DWORD len = SearchPathW(nullptr, L"tar.exe", nullptr, MAX_PATH, sysTar, nullptr);
+    if (len == 0 || len >= MAX_PATH) {
+        wcscpy_s(sysTar, L"C:\\Windows\\System32\\tar.exe");
+        if (!IsFileW(sysTar)) return false;
+    }
+
+    std::wstring cmd = L"\"" + std::wstring(sysTar) + L"\" -a -c -f \"" + outZipPath + L"\"";
+    for (const auto& item : items) {
+        std::wstring parent = GetParentDirW(item);
+        std::wstring name = GetFileNameW(item);
+        if (parent.size() >= 2 && parent.back() == L'\\' && !(parent.size() == 3 && parent[1] == L':')) {
+            parent.pop_back();
+        }
+        cmd += L" -C \"" + parent + L"\" \"" + name + L"\"";
+    }
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(procMutex);
+        hProcOut = pi.hProcess;
+    }
+
+    while (WaitForSingleObject(pi.hProcess, 100) == WAIT_TIMEOUT) {
+        if (cancelled.load()) {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+    }
+
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+
+    {
+        std::lock_guard<std::mutex> lock(procMutex);
+        hProcOut = nullptr;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    return !cancelled.load() && exitCode == 0 && IsFileW(outZipPath);
+}
+
+// ============================================================================
 // HTTP Helpers (WinHTTP) & GitHub Instance Discovery
 // ============================================================================
 
@@ -1467,59 +1737,95 @@ void RunUploadWorker(UploadDialogState* st) {
         bool needZip = (st->filePaths.size() > 1) || (st->filePaths.size() == 1 && IsDirectoryW(st->filePaths[0]));
 
         if (needZip) {
+            bool useTar = st->settings.useTarArchive;
+            bool useZipDeflate = (!useTar && st->settings.zipCompression);
+            std::wstring ext = useTar ? L".tar" : L".zip";
+
             wchar_t statusBuf[256];
-            swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Pakowanie ZIP...",
-                Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
+            if (useTar) {
+                swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Pakowanie TAR...",
+                    Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
+            } else if (useZipDeflate) {
+                swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Kompresja ZIP (DEFLATE)...",
+                    Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
+            } else {
+                swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Pakowanie ZIP...",
+                    Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
+            }
             PostStatus(hwnd, statusBuf);
 
-            std::wstring zipName;
+            std::wstring archiveName;
             if (st->filePaths.size() == 1) {
-                zipName = GetFileNameW(st->filePaths[0]) + L".zip";
+                archiveName = GetFileNameW(st->filePaths[0]) + ext;
             } else {
-                zipName = GetFileNameWithoutExtW(st->filePaths[0]) + L"_paczka.zip";
+                archiveName = GetFileNameWithoutExtW(st->filePaths[0]) + L"_paczka" + ext;
             }
 
             wchar_t tempDir[MAX_PATH] = {};
             GetTempPathW(MAX_PATH, tempDir);
-            tempZipPath = std::wstring(tempDir) + zipName;
+            tempZipPath = std::wstring(tempDir) + archiveName;
             DeleteFileW(tempZipPath.c_str());
 
-            StoreZipWriter zip;
-            if (!zip.Open(tempZipPath)) {
-                PostDone(hwnd, false, L"B\u0142\u0105d tworzenia archiwum ZIP", L"Nie uda\u0142o si\u0119 utworzy\u0107 pliku tymczasowego: " + tempZipPath);
-                return;
-            }
-
-            bool zipOk = true;
-            for (const auto& item : st->filePaths) {
-                if (st->cancelled.load()) {
-                    zipOk = false;
-                    break;
+            bool packOk = false;
+            if (useTar) {
+                UstarTarWriter tar;
+                if (!tar.Open(tempZipPath)) {
+                    PostDone(hwnd, false, L"B\u0142\u0105d tworzenia archiwum TAR", L"Nie uda\u0142o si\u0119 utworzy\u0107 pliku tymczasowego: " + tempZipPath);
+                    return;
                 }
-                if (IsFileW(item)) {
-                    if (!zip.AddFile(item, WideToUtf8(GetFileNameW(item)), st->cancelled)) {
-                        zipOk = false;
-                        break;
-                    }
-                } else if (IsDirectoryW(item)) {
-                    std::string rootName = WideToUtf8(GetFileNameW(item));
-                    if (!zip.AddFolderRecursive(item, rootName, st->cancelled)) {
-                        zipOk = false;
-                        break;
+                packOk = true;
+                for (const auto& item : st->filePaths) {
+                    if (st->cancelled.load()) { packOk = false; break; }
+                    if (IsFileW(item)) {
+                        if (!tar.AddFile(item, WideToUtf8(GetFileNameW(item)), st->cancelled)) { packOk = false; break; }
+                    } else if (IsDirectoryW(item)) {
+                        std::string rootName = WideToUtf8(GetFileNameW(item));
+                        if (!tar.AddFolderRecursive(item, rootName, st->cancelled)) { packOk = false; break; }
                     }
                 }
-            }
-
-            if (!zipOk || !zip.Finalize()) {
-                cleanupTemp();
-                if (!st->cancelled.load()) {
-                    PostDone(hwnd, false, L"B\u0142\u0105d pakowania ZIP", L"Nie uda\u0142o si\u0119 spakowa\u0107 zaznaczonych plik\u00f3w.");
+                if (!packOk || !tar.Finalize()) {
+                    cleanupTemp();
+                    if (!st->cancelled.load()) {
+                        PostDone(hwnd, false, L"B\u0142\u0105d pakowania TAR", L"Nie uda\u0142o si\u0119 spakowa\u0107 zaznaczonych plik\u00f3w.");
+                    }
+                    return;
                 }
-                return;
+            } else if (useZipDeflate) {
+                packOk = CreateCompressedZipWithTarExe(tempZipPath, st->filePaths, st->cancelled, st->procMutex, st->hUploadProc);
+                if (!packOk) {
+                    cleanupTemp();
+                    if (!st->cancelled.load()) {
+                        PostDone(hwnd, false, L"B\u0142\u0105d kompresji ZIP", L"Nie uda\u0142o si\u0119 skompresowa\u0107 plik\u00f3w przez tar.exe.");
+                    }
+                    return;
+                }
+            } else {
+                StoreZipWriter zip;
+                if (!zip.Open(tempZipPath)) {
+                    PostDone(hwnd, false, L"B\u0142\u0105d tworzenia archiwum ZIP", L"Nie uda\u0142o si\u0119 utworzy\u0107 pliku tymczasowego: " + tempZipPath);
+                    return;
+                }
+                packOk = true;
+                for (const auto& item : st->filePaths) {
+                    if (st->cancelled.load()) { packOk = false; break; }
+                    if (IsFileW(item)) {
+                        if (!zip.AddFile(item, WideToUtf8(GetFileNameW(item)), st->cancelled)) { packOk = false; break; }
+                    } else if (IsDirectoryW(item)) {
+                        std::string rootName = WideToUtf8(GetFileNameW(item));
+                        if (!zip.AddFolderRecursive(item, rootName, st->cancelled)) { packOk = false; break; }
+                    }
+                }
+                if (!packOk || !zip.Finalize()) {
+                    cleanupTemp();
+                    if (!st->cancelled.load()) {
+                        PostDone(hwnd, false, L"B\u0142\u0105d pakowania ZIP", L"Nie uda\u0142o si\u0119 spakowa\u0107 zaznaczonych plik\u00f3w.");
+                    }
+                    return;
+                }
             }
 
             targetFileToUpload = tempZipPath;
-            PostTitle(hwnd, zipName);
+            PostTitle(hwnd, archiveName);
         } else {
             targetFileToUpload = st->filePaths[0];
         }
@@ -2704,7 +3010,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.1.5");
+    Wh_Log(L"Initializing ffsend-context-menu v0.2.0");
     LoadSettings();
 
     bool anyHooked = false;
