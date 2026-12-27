@@ -2,7 +2,7 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.1.3
+// @version         0.1.4
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
@@ -61,6 +61,12 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 - expiryDays: 2
   $name: Default expiry (days)
   $description: Requested link lifetime in days (automatically clamped to each server's maximum).
+- checkPing: true
+  $name: Check server ping (speed test)
+  $description: Race candidate servers in parallel with early-exit (stops waiting ~150ms after the first fast server responds). Turn off to use the first working server in list order immediately.
+- checkUptime: true
+  $name: Check GitHub uptime status
+  $description: Fetch live uptime percentages from GitHub (tdulcet/send-instances-status) and skip degraded servers. Turn off for faster startup.
 - minUptimePercent: 80
   $name: Minimum server uptime (%)
   $description: Skip Send instances whose reported GitHub uptime is below this percentage.
@@ -100,6 +106,7 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -131,6 +138,8 @@ struct Settings {
     std::wstring customIconPath;
     int downloadLimit = 10;
     int expiryDays = 2;
+    bool checkPing = true;
+    bool checkUptime = true;
     int minUptimePercent = 80;
     std::vector<std::wstring> manualInstances;
     bool useGitHubDiscovery = true;
@@ -168,6 +177,9 @@ void LoadSettings() {
     s.expiryDays = Wh_GetIntSetting(L"expiryDays");
     if (s.expiryDays < 1) s.expiryDays = 1;
     if (s.expiryDays > 30) s.expiryDays = 30;
+
+    s.checkPing = Wh_GetIntSetting(L"checkPing") != 0;
+    s.checkUptime = Wh_GetIntSetting(L"checkUptime") != 0;
 
     s.minUptimePercent = Wh_GetIntSetting(L"minUptimePercent");
     if (s.minUptimePercent < 0) s.minUptimePercent = 0;
@@ -653,7 +665,7 @@ public:
 
     bool AddFile(const std::wstring& diskPath, const std::string& zipEntryNameUtf8, const std::atomic<bool>& cancelled) {
         if (m_file == INVALID_HANDLE_VALUE) return false;
-        HANDLE hIn = CreateFileW(diskPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        HANDLE hIn = CreateFileW(diskPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hIn == INVALID_HANDLE_VALUE) return false;
 
         LARGE_INTEGER fileSizeLI = {};
@@ -1087,77 +1099,176 @@ std::vector<SendInstance> DiscoverInstances(const std::vector<std::wstring>& man
     return list;
 }
 
+struct ProbeBatch {
+    std::mutex mtx;
+    std::vector<SendInstance> items;
+    std::atomic<int> remaining{0};
+    std::atomic<int> aliveEligibleCount{0};
+    std::atomic<bool> done{false};
+};
+
 std::vector<SendInstance> EvaluateInstances(
     std::vector<SendInstance> candidates,
     uint64_t totalInputSize,
+    bool checkPing,
+    bool checkUptime,
     int minUptimePercent,
-    bool useGitHubUptime,
     const std::atomic<bool>& cancelled)
 {
-    std::vector<std::thread> workers;
-    workers.reserve(candidates.size() * 2);
+    if (candidates.empty()) return {};
 
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        SendInstance* item = &candidates[i];
-
-        // 1. Probe /config and measure ping
-        workers.emplace_back([item, &cancelled]() {
-            if (cancelled.load()) return;
+    // Fast path: if ping test is disabled, probe servers sequentially in list order and return the first working one immediately
+    if (!checkPing) {
+        std::vector<SendInstance> result;
+        for (auto item : candidates) {
+            if (cancelled.load()) break;
             std::string body;
             DWORD status = 0;
             uint64_t elapsed = 9999;
-            if (HttpGetUtf8(item->url + "/config", 2200, body, status, elapsed) && status == 200) {
-                item->pingMs = elapsed;
+            if (HttpGetUtf8(item.url + "/config", 1500, body, status, elapsed) && status == 200) {
+                item.pingMs = elapsed;
                 uint64_t val = 0;
-                if (ExtractJsonUint64(body, "MAX_DOWNLOADS", val) && val > 0) {
-                    item->maxDownloads = (int)val;
-                }
-                if (ExtractJsonUint64(body, "MAX_EXPIRE_SECONDS", val) && val > 0) {
-                    item->maxExpireSec = (int64_t)val;
-                }
-                if (ExtractJsonUint64(body, "MAX_FILE_SIZE", val) && val > 0) {
-                    item->maxFileSize = val;
-                }
-                item->isAlive = true;
-            } else {
-                item->pingMs = elapsed;
-            }
-        });
+                if (ExtractJsonUint64(body, "MAX_DOWNLOADS", val) && val > 0) item.maxDownloads = (int)val;
+                if (ExtractJsonUint64(body, "MAX_EXPIRE_SECONDS", val) && val > 0) item.maxExpireSec = (int64_t)val;
+                if (ExtractJsonUint64(body, "MAX_FILE_SIZE", val) && val > 0) item.maxFileSize = val;
+                item.isAlive = true;
 
-        // 2. Fetch live uptime from GitHub status API
-        if (useGitHubUptime && !item->slug.empty()) {
-            workers.emplace_back([item, &cancelled]() {
-                if (cancelled.load()) return;
-                std::string uptimeUrl = "https://raw.githubusercontent.com/tdulcet/send-instances-status/HEAD/api/" + item->slug + "/uptime.json";
-                std::string body;
-                DWORD status = 0;
-                uint64_t elapsed = 0;
-                if (HttpGetUtf8(uptimeUrl, 1800, body, status, elapsed) && status == 200) {
-                    std::string msg;
-                    if (ExtractJsonString(body, "message", msg)) {
-                        double up = strtod(msg.c_str(), nullptr);
-                        if (up > 0.0) {
-                            item->uptime = up;
+                if (checkUptime && !item.slug.empty()) {
+                    std::string upBody;
+                    DWORD upStatus = 0;
+                    uint64_t upElapsed = 0;
+                    std::string uptimeUrl = "https://raw.githubusercontent.com/tdulcet/send-instances-status/HEAD/api/" + item.slug + "/uptime.json";
+                    if (HttpGetUtf8(uptimeUrl, 1200, upBody, upStatus, upElapsed) && upStatus == 200) {
+                        std::string msg;
+                        if (ExtractJsonString(upBody, "message", msg)) {
+                            double up = strtod(msg.c_str(), nullptr);
+                            if (up > 0.0) item.uptime = up;
+                        }
+                        std::string color;
+                        if (ExtractJsonString(upBody, "color", color) && color == "red") item.uptime = 30.0;
+                    }
+                }
+
+                bool sizeOk = (totalInputSize == 0 || item.maxFileSize == 0 || item.maxFileSize >= totalInputSize);
+                bool uptimeOk = (!checkUptime || item.uptime >= (double)minUptimePercent);
+                if (sizeOk && uptimeOk) {
+                    result.push_back(std::move(item));
+                    // Also keep remaining untested items as fallback? We return up to 1st alive + wait?
+                    // Break immediately for maximum speed!
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    // Parallel racing with early exit!
+    // Uses shared_ptr so slow/dead background requests never block the UI or cause use-after-free.
+    auto batch = std::make_shared<ProbeBatch>();
+    batch->items = std::move(candidates);
+    int totalTasks = (int)batch->items.size() * (checkUptime ? 2 : 1);
+    batch->remaining.store(totalTasks);
+
+    for (size_t i = 0; i < batch->items.size(); ++i) {
+        // 1. Probe /config and measure ping
+        std::thread([batch, i, totalInputSize, checkUptime, minUptimePercent]() {
+            SendInstance localCopy;
+            {
+                std::lock_guard<std::mutex> lock(batch->mtx);
+                localCopy = batch->items[i];
+            }
+            std::string body;
+            DWORD status = 0;
+            uint64_t elapsed = 9999;
+            if (HttpGetUtf8(localCopy.url + "/config", 1500, body, status, elapsed) && status == 200) {
+                uint64_t maxDl = localCopy.maxDownloads;
+                uint64_t maxExp = localCopy.maxExpireSec;
+                uint64_t maxSz = localCopy.maxFileSize;
+                uint64_t val = 0;
+                if (ExtractJsonUint64(body, "MAX_DOWNLOADS", val) && val > 0) maxDl = val;
+                if (ExtractJsonUint64(body, "MAX_EXPIRE_SECONDS", val) && val > 0) maxExp = val;
+                if (ExtractJsonUint64(body, "MAX_FILE_SIZE", val) && val > 0) maxSz = val;
+
+                bool sizeOk = (totalInputSize == 0 || maxSz == 0 || maxSz >= totalInputSize);
+                bool uptimeOk = true;
+                {
+                    std::lock_guard<std::mutex> lock(batch->mtx);
+                    batch->items[i].pingMs = elapsed;
+                    batch->items[i].maxDownloads = (int)maxDl;
+                    batch->items[i].maxExpireSec = (int64_t)maxExp;
+                    batch->items[i].maxFileSize = maxSz;
+                    batch->items[i].isAlive = true;
+                    uptimeOk = (!checkUptime || batch->items[i].uptime >= (double)minUptimePercent);
+                }
+                if (sizeOk && uptimeOk) {
+                    batch->aliveEligibleCount.fetch_add(1);
+                }
+            } else {
+                std::lock_guard<std::mutex> lock(batch->mtx);
+                batch->items[i].pingMs = elapsed;
+            }
+            batch->remaining.fetch_sub(1);
+        }).detach();
+
+        // 2. Fetch live uptime from GitHub status API (optional)
+        if (checkUptime) {
+            std::thread([batch, i]() {
+                std::string slug;
+                {
+                    std::lock_guard<std::mutex> lock(batch->mtx);
+                    slug = batch->items[i].slug;
+                }
+                if (!slug.empty()) {
+                    std::string uptimeUrl = "https://raw.githubusercontent.com/tdulcet/send-instances-status/HEAD/api/" + slug + "/uptime.json";
+                    std::string body;
+                    DWORD status = 0;
+                    uint64_t elapsed = 0;
+                    if (HttpGetUtf8(uptimeUrl, 1200, body, status, elapsed) && status == 200) {
+                        double upVal = -1.0;
+                        std::string msg;
+                        if (ExtractJsonString(body, "message", msg)) {
+                            double parsed = strtod(msg.c_str(), nullptr);
+                            if (parsed > 0.0) upVal = parsed;
+                        }
+                        std::string color;
+                        if (ExtractJsonString(body, "color", color) && color == "red") {
+                            upVal = 30.0;
+                        }
+                        if (upVal > 0.0) {
+                            std::lock_guard<std::mutex> lock(batch->mtx);
+                            batch->items[i].uptime = upVal;
                         }
                     }
-                    std::string color;
-                    if (ExtractJsonString(body, "color", color) && color == "red") {
-                        item->uptime = 30.0;
-                    }
                 }
-            });
+                batch->remaining.fetch_sub(1);
+            }).detach();
         }
     }
 
-    for (auto& th : workers) {
-        if (th.joinable()) th.join();
+    // Wait smartly: up to 1800ms max, OR stop just 180ms after the first eligible server responds!
+    ULONGLONG startWait = GetTickCount64();
+    ULONGLONG firstAliveTime = 0;
+    while (!cancelled.load()) {
+        int rem = batch->remaining.load();
+        if (rem <= 0) break;
+
+        ULONGLONG now = GetTickCount64();
+        if (batch->aliveEligibleCount.load() > 0) {
+            if (firstAliveTime == 0) firstAliveTime = now;
+            if (now - firstAliveTime >= 180) break; // Grace window for slightly faster neighbor
+        }
+        if (now - startWait >= 1800) break;
+        Sleep(20);
     }
 
     std::vector<SendInstance> eligible;
-    for (const auto& c : candidates) {
-        if (c.isAlive && c.uptime >= (double)minUptimePercent) {
-            if (totalInputSize == 0 || c.maxFileSize == 0 || c.maxFileSize >= totalInputSize) {
-                eligible.push_back(c);
+    {
+        std::lock_guard<std::mutex> lock(batch->mtx);
+        for (const auto& c : batch->items) {
+            if (c.isAlive && (!checkUptime || c.uptime >= (double)minUptimePercent)) {
+                if (totalInputSize == 0 || c.maxFileSize == 0 || c.maxFileSize >= totalInputSize) {
+                    eligible.push_back(c);
+                }
             }
         }
     }
@@ -1311,15 +1422,25 @@ void RunUploadWorker(UploadDialogState* st) {
 
         uint64_t totalInputSize = CalculateTotalInputSize(st->filePaths);
 
-        PostStatus(hwnd, st->settings.useGitHubDiscovery
-            ? L"Sprawdzanie serwer\u00f3w z GitHub (uptime i ping)..."
-            : L"Sprawdzanie po\u0142\u0105czenia i pingu serwer\u00f3w Send...");
+        // Fast path: probe manual/built-in instances first (zero GitHub README delay!)
+        PostStatus(hwnd, st->settings.checkPing
+            ? L"Szybki test serwer\u00f3w Send (ping)..."
+            : L"Sprawdzanie po\u0142\u0105czenia z serwerami Send...");
 
-        auto candidates = DiscoverInstances(st->settings.manualInstances, st->settings.useGitHubDiscovery);
+        auto candidates = DiscoverInstances(st->settings.manualInstances, false);
         if (st->cancelled.load()) return;
 
-        auto eligible = EvaluateInstances(candidates, totalInputSize, st->settings.minUptimePercent, st->settings.useGitHubDiscovery, st->cancelled);
+        auto eligible = EvaluateInstances(candidates, totalInputSize, st->settings.checkPing, st->settings.checkUptime, st->settings.minUptimePercent, st->cancelled);
         if (st->cancelled.load()) return;
+
+        // Only query GitHub send-instances directory if none of the manual/default servers responded/fit
+        if (eligible.empty() && st->settings.useGitHubDiscovery) {
+            PostStatus(hwnd, L"Szukanie zapasowych serwer\u00f3w na GitHub...");
+            candidates = DiscoverInstances(st->settings.manualInstances, true);
+            if (st->cancelled.load()) return;
+            eligible = EvaluateInstances(candidates, totalInputSize, st->settings.checkPing, st->settings.checkUptime, st->settings.minUptimePercent, st->cancelled);
+            if (st->cancelled.load()) return;
+        }
 
         if (eligible.empty()) {
             uint64_t maxLimit = 0;
@@ -2452,7 +2573,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.1.3");
+    Wh_Log(L"Initializing ffsend-context-menu v0.1.4");
     LoadSettings();
 
     bool anyHooked = false;
