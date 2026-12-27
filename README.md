@@ -58,12 +58,14 @@ Right-click any file, multiple files, or folder $\rightarrow$ **Send to** $\righ
 
 ```
 ffsend-sendto/
-├── ffsend-context-menu.wh.cpp  # Full Windhawk C++ mod (v0.1.0)
-├── ffsend-gui.cs               # Legacy C# WinForms standalone GUI (from master branch)
+├── ffsend-context-menu.wh.cpp  # Full Windhawk C++ mod (v0.4.1)
+├── ffsend-gui.cs               # Upgraded standalone C# GUI source
+├── installer/ffsend-sendto.iss # Inno Setup 6 installer script
+├── android/                    # 1:1 Android Share Sheet app (Send v3 E2EE)
+├── docs/screenshot-dark.png    # Dark mode dialog screenshot
 ├── ffsend.ico                  # Icon asset
 ├── ffsend.png                  # Source PNG icon
-├── build.bat                   # Legacy C# build script
-├── ffsend-sendto.cmd           # Legacy CMD helper
+├── build.bat                   # Builds ffsend-gui.exe + Inno Setup installer
 └── README.md                   # Documentation
 ```
 
