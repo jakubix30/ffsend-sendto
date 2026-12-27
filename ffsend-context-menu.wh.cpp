@@ -2,7 +2,7 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.1.2
+// @version         0.1.3
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
@@ -46,9 +46,9 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 
 // ==WindhawkModSettings==
 /*
-- ffsendPath: C:\bin\ffsend.exe
+- ffsendPath: ffsend.exe
   $name: Path to ffsend.exe
-  $description: Full path to ffsend.exe (or just "ffsend.exe" if it is in PATH).
+  $description: Executable name (searched in PATH environment variable by default) or full path to ffsend.exe.
 - menuText: "Send (ffsend)"
   $name: Context menu text
   $description: Label shown inside the "Send to" / "Wyślij do" submenu.
@@ -64,9 +64,15 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
 - minUptimePercent: 80
   $name: Minimum server uptime (%)
   $description: Skip Send instances whose reported GitHub uptime is below this percentage.
-- manualInstances: "https://send.turingpoint.de;https://send.codespace.cz;https://upload.nolog.cz;https://drop.chapril.org;https://send.vis.ee"
-  $name: Manual Send instances (priority list)
-  $description: "Semicolon-separated URLs tested first. Current EU instances: send.turingpoint.de (DE, 1 GB, 5 DL) | send.codespace.cz (CZ, 10 GB, 100 DL) | upload.nolog.cz (CZ, 5 GB, 500 DL) | drop.chapril.org (DE, 0.8 GB, 100 DL) | send.vis.ee (NL, 2.5 GB, 20 DL)"
+- manualInstances:
+  - "https://send.turingpoint.de"
+  - "https://send.codespace.cz"
+  - "https://upload.nolog.cz"
+  - "https://send.hostnetwork.xyz"
+  - "https://drop.chapril.org"
+  - "https://send.vis.ee"
+  $name: Manual Send instances (list)
+  $description: List of Send instance URLs (one per row, like instances.txt). Tested concurrently for ping, uptime, and size limit.
 - useGitHubDiscovery: true
   $name: Discover instances from GitHub
   $description: Dynamically fetch the latest instances list and live uptime stats from GitHub.
@@ -120,13 +126,13 @@ constexpr int kCtrlIcon = 206;
 // ============================================================================
 
 struct Settings {
-    std::wstring ffsendPath = L"C:\\bin\\ffsend.exe";
+    std::wstring ffsendPath = L"ffsend.exe";
     std::wstring menuText = L"Send (ffsend)";
     std::wstring customIconPath;
     int downloadLimit = 10;
     int expiryDays = 2;
     int minUptimePercent = 80;
-    std::wstring manualInstances;
+    std::vector<std::wstring> manualInstances;
     bool useGitHubDiscovery = true;
     int autoCloseMs = 1500;
 };
@@ -147,7 +153,7 @@ void LoadSettings() {
     Settings s;
     s.ffsendPath = GetStringSettingSafe(L"ffsendPath");
     if (s.ffsendPath.empty()) {
-        s.ffsendPath = L"C:\\bin\\ffsend.exe";
+        s.ffsendPath = L"ffsend.exe";
     }
     s.menuText = GetStringSettingSafe(L"menuText");
     if (s.menuText.empty()) {
@@ -167,7 +173,15 @@ void LoadSettings() {
     if (s.minUptimePercent < 0) s.minUptimePercent = 0;
     if (s.minUptimePercent > 100) s.minUptimePercent = 100;
 
-    s.manualInstances = GetStringSettingSafe(L"manualInstances");
+    for (int i = 0; i < 128; ++i) {
+        PCWSTR raw = Wh_GetStringSetting(L"manualInstances[%d]", i);
+        if (!raw) break;
+        std::wstring entry(raw);
+        Wh_FreeStringSetting(raw);
+        if (entry.empty()) break;
+        s.manualInstances.push_back(std::move(entry));
+    }
+
     s.useGitHubDiscovery = Wh_GetIntSetting(L"useGitHubDiscovery") != 0;
 
     s.autoCloseMs = Wh_GetIntSetting(L"autoCloseMs");
@@ -973,7 +987,7 @@ std::string ExtractHostFromUrl(const std::string& url) {
     return (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
 }
 
-std::vector<SendInstance> DiscoverInstances(const std::wstring& manualListW, bool useGitHub) {
+std::vector<SendInstance> DiscoverInstances(const std::vector<std::wstring>& manualListW, bool useGitHub) {
     std::vector<SendInstance> list;
     std::unordered_set<std::string> seen;
 
@@ -995,23 +1009,16 @@ std::vector<SendInstance> DiscoverInstances(const std::wstring& manualListW, boo
         }
     };
 
-    // 1. User-configured manual instances (highest priority)
-    if (!manualListW.empty()) {
-        std::string manualUtf8 = WideToUtf8(manualListW);
-        size_t pos = 0;
-        while (pos < manualUtf8.size()) {
-            size_t sep = manualUtf8.find_first_of(";,\r\n", pos);
-            std::string entry = TrimA((sep == std::string::npos) ? manualUtf8.substr(pos) : manualUtf8.substr(pos, sep - pos));
-            if (!entry.empty() && entry[0] != '#') {
-                std::string host = ExtractHostFromUrl(entry);
-                std::string slug = host;
-                for (char& ch : slug) {
-                    if (ch == '.') ch = '-';
-                }
-                addInst(entry, "Manual", slug, 99.0);
+    // 1. User-configured manual instances list (highest priority)
+    for (const auto& entryW : manualListW) {
+        std::string entry = TrimA(WideToUtf8(entryW));
+        if (!entry.empty() && entry[0] != '#') {
+            std::string host = ExtractHostFromUrl(entry);
+            std::string slug = host;
+            for (char& ch : slug) {
+                if (ch == '.') ch = '-';
             }
-            if (sep == std::string::npos) break;
-            pos = sep + 1;
+            addInst(entry, "Manual", slug, 99.0);
         }
     }
 
@@ -1893,10 +1900,20 @@ void ExtractPathsFromShell(
     }
 }
 
+std::wstring NormalizeMenuTextW(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c == L'&') continue;
+        out.push_back((wchar_t)towlower(c));
+    }
+    return TrimW(out);
+}
+
 bool IsSendToSubMenu(HMENU hMainMenu, HMENU hSubMenu) {
     if (!hSubMenu || !IsMenu(hSubMenu)) return false;
 
-    // 1. Check parent menu item text ("Wyślij do" / "Send to")
+    // 1. Check parent menu item text ("Wyślij do" / "Send to", ignoring '&' mnemonics)
     if (hMainMenu && IsMenu(hMainMenu)) {
         int count = GetMenuItemCount(hMainMenu);
         for (int i = 0; i < count; ++i) {
@@ -1909,17 +1926,17 @@ bool IsSendToSubMenu(HMENU hMainMenu, HMENU hSubMenu) {
             if (!GetMenuItemInfoW(hMainMenu, i, TRUE, &mii)) continue;
             if (mii.fType & MFT_SEPARATOR) continue;
             if (mii.hSubMenu == hSubMenu) {
-                std::wstring lower = ToLowerW(text);
-                if (lower.find(L"wy\u015blij do") != std::wstring::npos ||
-                    lower.find(L"send to") != std::wstring::npos) {
+                std::wstring norm = NormalizeMenuTextW(text);
+                if (norm.find(L"wy\u015blij do") != std::wstring::npos ||
+                    norm.find(L"send to") != std::wstring::npos) {
                     return true;
                 }
-                return false;
+                // Do not return false early — fall through to child-item signature check
             }
         }
     }
 
-    // 2. Fallback: recognize well-known items inside SendTo submenu
+    // 2. Fallback: recognize well-known items inside SendTo submenu (ignoring '&' mnemonics)
     int subCount = GetMenuItemCount(hSubMenu);
     for (int i = 0; i < subCount; ++i) {
         MENUITEMINFOW mii = {};
@@ -1930,13 +1947,13 @@ bool IsSendToSubMenu(HMENU hMainMenu, HMENU hSubMenu) {
         mii.cch = ARRAYSIZE(text);
         if (!GetMenuItemInfoW(hSubMenu, i, TRUE, &mii)) continue;
         if (mii.fType & MFT_SEPARATOR) continue;
-        std::wstring lower = ToLowerW(text);
-        if (lower.find(L"adresat poczty") != std::wstring::npos ||
-            lower.find(L"mail recipient") != std::wstring::npos ||
-            lower.find(L"folder skompresowany") != std::wstring::npos ||
-            lower.find(L"compressed (zipped)") != std::wstring::npos ||
-            lower.find(L"pulpit (utw\u00f3rz skr\u00f3t)") != std::wstring::npos ||
-            lower.find(L"desktop (create shortcut)") != std::wstring::npos) {
+        std::wstring norm = NormalizeMenuTextW(text);
+        if (norm.find(L"adresat poczty") != std::wstring::npos ||
+            norm.find(L"mail recipient") != std::wstring::npos ||
+            norm.find(L"folder skompresowany") != std::wstring::npos ||
+            norm.find(L"compressed (zipped)") != std::wstring::npos ||
+            norm.find(L"pulpit (utw\u00f3rz skr\u00f3t)") != std::wstring::npos ||
+            norm.find(L"desktop (create shortcut)") != std::wstring::npos) {
             return true;
         }
     }
@@ -2032,21 +2049,21 @@ void TryInjectIntoSendToSubMenu(IUnknown* pThis, HMENU hSubMenu) {
 
 // Thread-local active context menu tracking during TrackPopupMenu / TrackPopupMenuEx
 struct ActiveTrackState {
-    HWND hwnd = nullptr;
-    WNDPROC origWndProc = nullptr;
+    HHOOK hHook = nullptr;
     MenuContextData data;
     bool valid = false;
 };
 
 thread_local ActiveTrackState t_activeTrack;
 
-LRESULT CALLBACK TrackMenuSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    WNDPROC orig = t_activeTrack.origWndProc;
-    LRESULT res = orig ? CallWindowProcW(orig, hwnd, uMsg, wParam, lParam) : DefWindowProcW(hwnd, uMsg, wParam, lParam);
-    if (uMsg == WM_INITMENUPOPUP && t_activeTrack.valid) {
-        TryInjectIntoSendToSubMenuData(t_activeTrack.data, (HMENU)wParam);
+LRESULT CALLBACK CallWndRetHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && lParam && t_activeTrack.valid) {
+        auto* cw = (CWPRETSTRUCT*)lParam;
+        if (cw->message == WM_INITMENUPOPUP && cw->wParam) {
+            TryInjectIntoSendToSubMenuData(t_activeTrack.data, (HMENU)cw->wParam);
+        }
     }
-    return res;
+    return CallNextHookEx(t_activeTrack.hHook, nCode, wParam, lParam);
 }
 
 bool FindMenuDataByHMenu(HMENU hmenu, MenuContextData& outData) {
@@ -2070,32 +2087,22 @@ TrackPopupMenuEx_t TrackPopupMenuEx_Original = nullptr;
 
 BOOL WINAPI TrackPopupMenuEx_Hook(HMENU hmenu, UINT uFlags, int x, int y, HWND hwnd, LPTPMPARAMS lptpm) {
     MenuContextData data;
-    bool installedSubclass = false;
     ActiveTrackState prev = t_activeTrack;
+    bool installed = false;
 
-    if (hwnd && IsWindow(hwnd) && FindMenuDataByHMenu(hmenu, data)) {
-        WNDPROC curProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if (curProc && curProc != TrackMenuSubclassProc) {
-            t_activeTrack.hwnd = hwnd;
-            t_activeTrack.origWndProc = curProc;
-            t_activeTrack.data = data;
-            t_activeTrack.valid = true;
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)TrackMenuSubclassProc);
-            installedSubclass = true;
-        }
+    if (FindMenuDataByHMenu(hmenu, data)) {
+        t_activeTrack.data = data;
+        t_activeTrack.valid = true;
+        t_activeTrack.hHook = SetWindowsHookExW(WH_CALLWNDPROCRET, CallWndRetHookProc, nullptr, GetCurrentThreadId());
+        installed = (t_activeTrack.hHook != nullptr);
     }
 
     BOOL result = TrackPopupMenuEx_Original(hmenu, uFlags, x, y, hwnd, lptpm);
 
-    if (installedSubclass) {
-        if (IsWindow(hwnd)) {
-            WNDPROC nowProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-            if (nowProc == TrackMenuSubclassProc) {
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)t_activeTrack.origWndProc);
-            }
-        }
-        t_activeTrack = prev;
+    if (installed && t_activeTrack.hHook) {
+        UnhookWindowsHookEx(t_activeTrack.hHook);
     }
+    t_activeTrack = prev;
 
     return result;
 }
@@ -2105,32 +2112,22 @@ TrackPopupMenu_t TrackPopupMenu_Original = nullptr;
 
 BOOL WINAPI TrackPopupMenu_Hook(HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect) {
     MenuContextData data;
-    bool installedSubclass = false;
     ActiveTrackState prev = t_activeTrack;
+    bool installed = false;
 
-    if (hWnd && IsWindow(hWnd) && FindMenuDataByHMenu(hMenu, data)) {
-        WNDPROC curProc = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
-        if (curProc && curProc != TrackMenuSubclassProc) {
-            t_activeTrack.hwnd = hWnd;
-            t_activeTrack.origWndProc = curProc;
-            t_activeTrack.data = data;
-            t_activeTrack.valid = true;
-            SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)TrackMenuSubclassProc);
-            installedSubclass = true;
-        }
+    if (FindMenuDataByHMenu(hMenu, data)) {
+        t_activeTrack.data = data;
+        t_activeTrack.valid = true;
+        t_activeTrack.hHook = SetWindowsHookExW(WH_CALLWNDPROCRET, CallWndRetHookProc, nullptr, GetCurrentThreadId());
+        installed = (t_activeTrack.hHook != nullptr);
     }
 
     BOOL result = TrackPopupMenu_Original(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
 
-    if (installedSubclass) {
-        if (IsWindow(hWnd)) {
-            WNDPROC nowProc = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
-            if (nowProc == TrackMenuSubclassProc) {
-                SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)t_activeTrack.origWndProc);
-            }
-        }
-        t_activeTrack = prev;
+    if (installed && t_activeTrack.hHook) {
+        UnhookWindowsHookEx(t_activeTrack.hHook);
     }
+    t_activeTrack = prev;
 
     return result;
 }
@@ -2455,7 +2452,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.1.2");
+    Wh_Log(L"Initializing ffsend-context-menu v0.1.3");
     LoadSettings();
 
     bool anyHooked = false;
