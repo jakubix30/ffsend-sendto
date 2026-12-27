@@ -2,7 +2,9 @@
 
 A native Windows Explorer **Windhawk Mod** (`ffsend-context-menu.wh.cpp`) that integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Explorer context menu — **no external `ffsend-gui.exe` or `instances.txt` required**.
 
-Right-click any file, multiple files, or folder $\rightarrow$ **Wyślij przez Send (ffsend)** $\rightarrow$ get a secure download link copied straight to your clipboard!
+Right-click any file, multiple files, or folder $\rightarrow$ **Send to** $\rightarrow$ **Send (ffsend)** $\rightarrow$ get a secure download link copied straight to your clipboard!
+
+![Send (ffsend) Dark Mode Dialog](docs/screenshot-dark.png)
 
 ---
 
