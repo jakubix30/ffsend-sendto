@@ -18,9 +18,13 @@ Right-click any file, multiple files, or folder $\rightarrow$ **Wyślij przez Se
   * Automatically selects the fastest responsive server.
 * 🛡️ **Automatic Fallback to Backup Instances**:
   * If the primary upload fails, seamlessly switches to the next fastest eligible backup server.
-* 📦 **Native Pure-C++ Store ZIP Writer**:
-  * Multiple files or folders are automatically bundled into a standard UTF-8 `.zip` archive (Store method 0, zero CPU overhead, chunked 1 MB I/O, IEEE CRC32) instead of `ffsend`'s `.tar`.
-  * Temporary `.zip` is automatically deleted after upload or cancellation.
+* 📦 **Flexible Archive Formats & Compression Levels**:
+  * **`.zip`** — Store (instant pure C++ `StoreZipWriter`) or compressed (`7z.exe` / built-in `tar.exe`).
+  * **`.tar`** — Uncompressed pure C++ `UstarTarWriter` (zero CRC32, minimal overhead, GNU `@LongLink`, UTF-8).
+  * **`.tar.gz`** — Gzip compressed via built-in Windows `tar.exe` (`--options gzip:compression-level=1|5|9`).
+  * **`.7z`** — Highest compression via `7z.exe` (`-mx=0|1|5|9`).
+  * Compression level dropdown: `store` (0), `fast` (1), `normal` (5), `ultra` (9).
+  * Temporary archive is automatically deleted after upload or cancellation.
 * 📊 **Native Win32 Real-Time Progress Dialog**:
   * Runs on a dedicated thread inside `explorer.exe` (never freezes Explorer).
   * Displays transferred size, total size, percentage, speed, ETA, active server, country, and ping.

@@ -2,7 +2,7 @@
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
 // @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
-// @version         0.2.0
+// @version         0.3.0
 // @author          Antigravity
 // @include         explorer.exe
 // @architecture    x86-64
@@ -57,13 +57,23 @@ Integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Window
   $description: Optional full path to an .ico or .exe file for the menu/dialog icon.
 - archiveFormat: zip
   $name: Archive format (multiple files / folders)
-  $description: Format used when bundling multiple selected files or folders. Both ZIP (Store) and TAR without compression are nearly identical in speed (disk I/O bound); TAR skips CRC32 for slightly lower CPU overhead, while ZIP works everywhere out of the box.
+  $description: Format used when bundling multiple selected files or folders (.tar, .tar.gz, .zip, or .7z).
   $options:
-  - zip: ZIP (universal - Windows, macOS, Android, iOS)
-  - tar: TAR (uncompressed, lowest overhead, native on Windows 10/11)
-- zipCompression: false
-  $name: Compress ZIP archive (DEFLATE)
-  $description: Only applies when Archive format is ZIP. Off = Store mode (instant, zero CPU load). On = compresses files using built-in Windows tar.exe (smaller upload, slower packing).
+  - zip: .zip (universal - Windows, macOS, Android, iOS)
+  - tar: .tar (uncompressed, minimal overhead)
+  - tar.gz: .tar.gz (gzip compressed via built-in tar.exe)
+  - 7z: .7z (best compression, requires 7-Zip)
+- compressionLevel: store
+  $name: Compression level
+  $description: Applies to .zip, .tar.gz, and .7z (.tar is always uncompressed). Store = instant with zero CPU load.
+  $options:
+  - store: 0 - None / Store (instant, no compression)
+  - fast: 1 - Fast
+  - normal: 5 - Normal (balanced)
+  - ultra: 9 - Ultra (smallest size, slowest)
+- sevenZipPath: 7z.exe
+  $name: Path to 7z.exe (for .7z and compressed .zip)
+  $description: Executable name (searched in PATH by default, plus C:\Program Files\7-Zip\7z.exe) or full path.
 - downloadLimit: 10
   $name: Default download limit
   $description: Requested download count limit (automatically clamped to each server's maximum).
@@ -143,12 +153,20 @@ constexpr int kCtrlIcon = 206;
 // Settings
 // ============================================================================
 
+enum class ArchiveFormat {
+    Zip,
+    Tar,
+    TarGz,
+    SevenZip
+};
+
 struct Settings {
     std::wstring ffsendPath = L"ffsend.exe";
     std::wstring menuText = L"Send (ffsend)";
     std::wstring customIconPath;
-    bool useTarArchive = false;
-    bool zipCompression = false;
+    ArchiveFormat archiveFormat = ArchiveFormat::Zip;
+    int compressionLevel = 0; // 0 = store, 1 = fast, 5 = normal, 9 = ultra
+    std::wstring sevenZipPath = L"7z.exe";
     int downloadLimit = 10;
     int expiryDays = 2;
     bool checkPing = true;
@@ -184,8 +202,31 @@ void LoadSettings() {
     s.customIconPath = GetStringSettingSafe(L"customIconPath");
 
     std::wstring fmt = GetStringSettingSafe(L"archiveFormat");
-    s.useTarArchive = (_wcsicmp(fmt.c_str(), L"tar") == 0);
-    s.zipCompression = Wh_GetIntSetting(L"zipCompression") != 0;
+    if (_wcsicmp(fmt.c_str(), L"tar") == 0) {
+        s.archiveFormat = ArchiveFormat::Tar;
+    } else if (_wcsicmp(fmt.c_str(), L"tar.gz") == 0 || _wcsicmp(fmt.c_str(), L"targz") == 0 || _wcsicmp(fmt.c_str(), L"tgz") == 0) {
+        s.archiveFormat = ArchiveFormat::TarGz;
+    } else if (_wcsicmp(fmt.c_str(), L"7z") == 0) {
+        s.archiveFormat = ArchiveFormat::SevenZip;
+    } else {
+        s.archiveFormat = ArchiveFormat::Zip;
+    }
+
+    std::wstring lvl = GetStringSettingSafe(L"compressionLevel");
+    if (_wcsicmp(lvl.c_str(), L"fast") == 0) {
+        s.compressionLevel = 1;
+    } else if (_wcsicmp(lvl.c_str(), L"normal") == 0) {
+        s.compressionLevel = 5;
+    } else if (_wcsicmp(lvl.c_str(), L"ultra") == 0) {
+        s.compressionLevel = 9;
+    } else {
+        s.compressionLevel = 0;
+    }
+
+    s.sevenZipPath = GetStringSettingSafe(L"sevenZipPath");
+    if (s.sevenZipPath.empty()) {
+        s.sevenZipPath = L"7z.exe";
+    }
 
     s.downloadLimit = Wh_GetIntSetting(L"downloadLimit");
     if (s.downloadLimit < 1) s.downloadLimit = 1;
@@ -1090,37 +1131,43 @@ std::wstring GetParentDirW(const std::wstring& path) {
     return trimmed.substr(0, pos);
 }
 
-bool CreateCompressedZipWithTarExe(
-    const std::wstring& outZipPath,
-    const std::vector<std::wstring>& items,
+std::wstring Resolve7zPath(const Settings& settings) {
+    if (!settings.sevenZipPath.empty() && IsFileW(settings.sevenZipPath)) {
+        return settings.sevenZipPath;
+    }
+    wchar_t found[MAX_PATH] = {};
+    if (!settings.sevenZipPath.empty()) {
+        DWORD len = SearchPathW(nullptr, settings.sevenZipPath.c_str(), L".exe", MAX_PATH, found, nullptr);
+        if (len > 0 && len < MAX_PATH) return found;
+    }
+    DWORD len = SearchPathW(nullptr, L"7z.exe", nullptr, MAX_PATH, found, nullptr);
+    if (len > 0 && len < MAX_PATH) return found;
+
+    const wchar_t* commonPaths[] = {
+        L"C:\\Program Files\\7-Zip\\7z.exe",
+        L"C:\\Program Files (x86)\\7-Zip\\7z.exe"
+    };
+    for (const wchar_t* p : commonPaths) {
+        if (IsFileW(p)) return p;
+    }
+    return L"";
+}
+
+bool RunHiddenProcessWait(
+    const std::wstring& cmdLine,
     const std::atomic<bool>& cancelled,
     std::mutex& procMutex,
-    HANDLE& hProcOut)
+    HANDLE& hProcOut,
+    DWORD& outExitCode)
 {
-    wchar_t sysTar[MAX_PATH] = {};
-    DWORD len = SearchPathW(nullptr, L"tar.exe", nullptr, MAX_PATH, sysTar, nullptr);
-    if (len == 0 || len >= MAX_PATH) {
-        wcscpy_s(sysTar, L"C:\\Windows\\System32\\tar.exe");
-        if (!IsFileW(sysTar)) return false;
-    }
-
-    std::wstring cmd = L"\"" + std::wstring(sysTar) + L"\" -a -c -f \"" + outZipPath + L"\"";
-    for (const auto& item : items) {
-        std::wstring parent = GetParentDirW(item);
-        std::wstring name = GetFileNameW(item);
-        if (parent.size() >= 2 && parent.back() == L'\\' && !(parent.size() == 3 && parent[1] == L':')) {
-            parent.pop_back();
-        }
-        cmd += L" -C \"" + parent + L"\" \"" + name + L"\"";
-    }
-
+    outExitCode = (DWORD)-1;
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi = {};
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
 
     if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
@@ -1139,8 +1186,7 @@ bool CreateCompressedZipWithTarExe(
         }
     }
 
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    GetExitCodeProcess(pi.hProcess, &outExitCode);
 
     {
         std::lock_guard<std::mutex> lock(procMutex);
@@ -1148,8 +1194,66 @@ bool CreateCompressedZipWithTarExe(
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    return !cancelled.load() && outExitCode == 0;
+}
 
-    return !cancelled.load() && exitCode == 0 && IsFileW(outZipPath);
+bool CreateArchiveWithTarExe(
+    const std::wstring& outPath,
+    const std::vector<std::wstring>& items,
+    bool gzipMode,
+    int compressionLevel,
+    const std::atomic<bool>& cancelled,
+    std::mutex& procMutex,
+    HANDLE& hProcOut)
+{
+    wchar_t sysTar[MAX_PATH] = {};
+    DWORD len = SearchPathW(nullptr, L"tar.exe", nullptr, MAX_PATH, sysTar, nullptr);
+    if (len == 0 || len >= MAX_PATH) {
+        wcscpy_s(sysTar, L"C:\\Windows\\System32\\tar.exe");
+        if (!IsFileW(sysTar)) return false;
+    }
+
+    std::wstring cmd = L"\"" + std::wstring(sysTar) + L"\"";
+    if (gzipMode) {
+        int gzLvl = (compressionLevel <= 0) ? 1 : compressionLevel;
+        cmd += L" -czf \"" + outPath + L"\" --options gzip:compression-level=" + std::to_wstring(gzLvl);
+    } else {
+        cmd += L" -a -c -f \"" + outPath + L"\"";
+    }
+
+    for (const auto& item : items) {
+        std::wstring parent = GetParentDirW(item);
+        std::wstring name = GetFileNameW(item);
+        if (parent.size() >= 2 && parent.back() == L'\\' && !(parent.size() == 3 && parent[1] == L':')) {
+            parent.pop_back();
+        }
+        cmd += L" -C \"" + parent + L"\" \"" + name + L"\"";
+    }
+
+    DWORD exitCode = (DWORD)-1;
+    return RunHiddenProcessWait(cmd, cancelled, procMutex, hProcOut, exitCode) && IsFileW(outPath);
+}
+
+bool CreateArchiveWith7z(
+    const std::wstring& sevenZipExe,
+    const std::wstring& outPath,
+    const std::wstring& typeFlag, // L"7z" or L"zip"
+    int compressionLevel,
+    const std::vector<std::wstring>& items,
+    const std::atomic<bool>& cancelled,
+    std::mutex& procMutex,
+    HANDLE& hProcOut)
+{
+    std::wstring cmd = L"\"" + sevenZipExe + L"\" a -t" + typeFlag
+        + L" -mx=" + std::to_wstring(compressionLevel)
+        + L" -y \"" + outPath + L"\"";
+
+    for (const auto& item : items) {
+        cmd += L" \"" + item + L"\"";
+    }
+
+    DWORD exitCode = (DWORD)-1;
+    return RunHiddenProcessWait(cmd, cancelled, procMutex, hProcOut, exitCode) && IsFileW(outPath);
 }
 
 // ============================================================================
@@ -1737,21 +1841,29 @@ void RunUploadWorker(UploadDialogState* st) {
         bool needZip = (st->filePaths.size() > 1) || (st->filePaths.size() == 1 && IsDirectoryW(st->filePaths[0]));
 
         if (needZip) {
-            bool useTar = st->settings.useTarArchive;
-            bool useZipDeflate = (!useTar && st->settings.zipCompression);
-            std::wstring ext = useTar ? L".tar" : L".zip";
+            ArchiveFormat fmt = st->settings.archiveFormat;
+            int level = st->settings.compressionLevel;
+
+            std::wstring ext = L".zip";
+            std::wstring actionLabel = L"Pakowanie ZIP...";
+            if (fmt == ArchiveFormat::Tar) {
+                ext = L".tar";
+                actionLabel = L"Pakowanie TAR...";
+            } else if (fmt == ArchiveFormat::TarGz) {
+                ext = L".tar.gz";
+                actionLabel = L"Kompresja TAR.GZ (poz. " + std::to_wstring(level <= 0 ? 1 : level) + L")...";
+            } else if (fmt == ArchiveFormat::SevenZip) {
+                ext = L".7z";
+                actionLabel = (level <= 0)
+                    ? L"Pakowanie 7Z (Store)..."
+                    : (L"Kompresja 7Z (poz. " + std::to_wstring(level) + L")...");
+            } else if (level > 0) {
+                actionLabel = L"Kompresja ZIP (poz. " + std::to_wstring(level) + L")...";
+            }
 
             wchar_t statusBuf[256];
-            if (useTar) {
-                swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Pakowanie TAR...",
-                    Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
-            } else if (useZipDeflate) {
-                swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Kompresja ZIP (DEFLATE)...",
-                    Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
-            } else {
-                swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 Pakowanie ZIP...",
-                    Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime);
-            }
+            swprintf_s(statusBuf, L"%s (ping: %llu ms \u2022 Uptime: %.1f%%) \u2022 %s",
+                Utf8ToWide(best.host).c_str(), (unsigned long long)best.pingMs, best.uptime, actionLabel.c_str());
             PostStatus(hwnd, statusBuf);
 
             std::wstring archiveName;
@@ -1767,7 +1879,7 @@ void RunUploadWorker(UploadDialogState* st) {
             DeleteFileW(tempZipPath.c_str());
 
             bool packOk = false;
-            if (useTar) {
+            if (fmt == ArchiveFormat::Tar) {
                 UstarTarWriter tar;
                 if (!tar.Open(tempZipPath)) {
                     PostDone(hwnd, false, L"B\u0142\u0105d tworzenia archiwum TAR", L"Nie uda\u0142o si\u0119 utworzy\u0107 pliku tymczasowego: " + tempZipPath);
@@ -1790,16 +1902,46 @@ void RunUploadWorker(UploadDialogState* st) {
                     }
                     return;
                 }
-            } else if (useZipDeflate) {
-                packOk = CreateCompressedZipWithTarExe(tempZipPath, st->filePaths, st->cancelled, st->procMutex, st->hUploadProc);
+            } else if (fmt == ArchiveFormat::TarGz) {
+                packOk = CreateArchiveWithTarExe(tempZipPath, st->filePaths, true, level, st->cancelled, st->procMutex, st->hUploadProc);
                 if (!packOk) {
                     cleanupTemp();
                     if (!st->cancelled.load()) {
-                        PostDone(hwnd, false, L"B\u0142\u0105d kompresji ZIP", L"Nie uda\u0142o si\u0119 skompresowa\u0107 plik\u00f3w przez tar.exe.");
+                        PostDone(hwnd, false, L"B\u0142\u0105d kompresji TAR.GZ", L"Nie uda\u0142o si\u0119 utworzy\u0107 archiwum .tar.gz przez tar.exe.");
+                    }
+                    return;
+                }
+            } else if (fmt == ArchiveFormat::SevenZip) {
+                std::wstring sevenZipExe = Resolve7zPath(st->settings);
+                if (sevenZipExe.empty()) {
+                    PostDone(hwnd, false, L"Nie znaleziono 7z.exe", L"Zainstaluj 7-Zip lub ustaw poprawn\u0105 \u015bcie\u017ck\u0119 sevenZipPath w ustawieniach moda.");
+                    return;
+                }
+                packOk = CreateArchiveWith7z(sevenZipExe, tempZipPath, L"7z", level, st->filePaths, st->cancelled, st->procMutex, st->hUploadProc);
+                if (!packOk) {
+                    cleanupTemp();
+                    if (!st->cancelled.load()) {
+                        PostDone(hwnd, false, L"B\u0142\u0105d kompresji 7Z", L"Nie uda\u0142o si\u0119 utworzy\u0107 archiwum .7z przez 7z.exe.");
+                    }
+                    return;
+                }
+            } else if (level > 0) {
+                // Compressed ZIP: prefer 7z.exe (honors compression level 1/5/9), fallback to built-in tar.exe
+                std::wstring sevenZipExe = Resolve7zPath(st->settings);
+                if (!sevenZipExe.empty()) {
+                    packOk = CreateArchiveWith7z(sevenZipExe, tempZipPath, L"zip", level, st->filePaths, st->cancelled, st->procMutex, st->hUploadProc);
+                } else {
+                    packOk = CreateArchiveWithTarExe(tempZipPath, st->filePaths, false, level, st->cancelled, st->procMutex, st->hUploadProc);
+                }
+                if (!packOk) {
+                    cleanupTemp();
+                    if (!st->cancelled.load()) {
+                        PostDone(hwnd, false, L"B\u0142\u0105d kompresji ZIP", L"Nie uda\u0142o si\u0119 skompresowa\u0107 plik\u00f3w.");
                     }
                     return;
                 }
             } else {
+                // ZIP Store (instant, zero CPU load, pure C++)
                 StoreZipWriter zip;
                 if (!zip.Open(tempZipPath)) {
                     PostDone(hwnd, false, L"B\u0142\u0105d tworzenia archiwum ZIP", L"Nie uda\u0142o si\u0119 utworzy\u0107 pliku tymczasowego: " + tempZipPath);
@@ -3010,7 +3152,7 @@ HRESULT WINAPI Storage_CDefFolderMenu_Create2_Hook(
 // ============================================================================
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Initializing ffsend-context-menu v0.2.0");
+    Wh_Log(L"Initializing ffsend-context-menu v0.3.0");
     LoadSettings();
 
     bool anyHooked = false;
