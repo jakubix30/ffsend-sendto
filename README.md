@@ -1,92 +1,50 @@
-# ffsend-sendto
+# ffsend-sendto (Windhawk Mod)
 
-A standalone, zero-dependency Windows **"Send to" Context Menu** companion and mini-GUI for [ffsend](https://github.com/timvisee/ffsend) (Firefox Send / Send service client).
+A native Windows Explorer **Windhawk Mod** (`ffsend-context-menu.wh.cpp`) that integrates [ffsend](https://github.com/timvisee/ffsend) directly into the Explorer context menu — **no external `ffsend-gui.exe` or `instances.txt` required**.
 
-Right-click any file or folder $\rightarrow$ **Send to** $\rightarrow$ **Send (ffsend)** $\rightarrow$ get a secure download link copied straight to your clipboard!
+Right-click any file, multiple files, or folder $\rightarrow$ **Wyślij przez Send (ffsend)** $\rightarrow$ get a secure download link copied straight to your clipboard!
 
 ---
 
 ## ✨ Features
 
-* 🖱️ **Seamless Context Menu Integration**: Send files straight from Windows Explorer via the native *Send to* (*Wyślij do*) menu.
-* 📦 **Self-Contained Standalone Executable**: No configuration files or text files needed. Runs as a clean, single `.exe`.
+* 🖱️ **Direct Explorer Context Menu Integration**: Hooks `SHCreateDefaultContextMenu` and `CDefFolderMenu_Create2` to add **Wyślij przez Send (ffsend)** cleanly above *Send to* / *Wyślij do*, complete with an icon.
 * 🌐 **Dynamic GitHub Discovery & Live Uptime Tracking**:
-  * Automatically checks the community directory at [timvisee/send-instances](https://github.com/timvisee/send-instances).
-  * Queries live Uptime stats via [tdulcet/send-instances-status](https://github.com/tdulcet/send-instances-status) API.
-  * Discards unstable/degraded instances (e.g. uptime < 80% or marked red).
-* ⚡ **Pre-Compression Connection, Proximity & Ping Check**:
-  * Calculates uncompressed folder/file size before touching files or compressing.
-  * Filters out instances whose `MAX_FILE_SIZE` cannot hold the files.
-  * Concurrently measures latency (ping in ms) to find the geographically closest and fastest responding European server (e.g., Czechia 🇨🇿, Germany 🇩🇪, Netherlands 🇳🇱).
+  * Fetches community instances from [timvisee/send-instances](https://github.com/timvisee/send-instances) (with built-in European fallbacks).
+  * Checks live uptime via [tdulcet/send-instances-status](https://github.com/tdulcet/send-instances-status) and skips degraded servers.
+* ⚡ **Pre-Compression Connection, Proximity & Size Check**:
+  * Calculates uncompressed file/folder size before creating any ZIP archive.
+  * Concurrently probes `/config` via WinHTTP, measuring latency (ping in ms) and rejecting servers too small for the file.
+  * Automatically selects the fastest responsive server.
 * 🛡️ **Automatic Fallback to Backup Instances**:
-  * If the primary selected instance fails or disconnects during upload, the application seamlessly fails over to the next fastest reliable backup server.
-* 📦 **Automatic ZIP Packaging (Store Mode)**: Selecting multiple files or directories bundles them into a standard `.zip` archive using `NoCompression` (Store mode / zero CPU load) instead of `ffsend`'s default `.tar`, so any recipient on Windows, macOS, or mobile can open it natively.
-* 📊 **Real-Time Progress & Speed**: Live determinate progress bar displaying:
-  * Transferred vs Total size (e.g. `14.2 MB / 45.0 MB (31%)`)
-  * Real-time upload speed (e.g. `• 2.85 MB/s`)
-  * Estimated time remaining (e.g. `• ok. 11s`)
-  * Active server name, country, and ping latency.
-* 📋 **Automatic Clipboard Copy**: Generated share URLs are instantly copied to your Windows clipboard (`Ctrl + V`).
-* ⏱️ **Preconfigured Dynamic Limits**: Uploads default to **10 downloads** and **2 days (48h)** expiry, dynamically clamped to each server's specific limit so uploads never get rejected.
-* 🪟 **Native Mini-GUI**: Clean, lightweight Windows dialog (~29 KB binary) with zero console flashing and an embedded icon. Auto-closes after 1.5 seconds on success or instantly on `Esc`/`Enter`.
-* 🪶 **Zero External Dependencies**: Pure C# WinForms application compiled with the built-in Microsoft .NET Framework compiler (`csc.exe`). No heavy runtimes or package managers required.
+  * If the primary upload fails, seamlessly switches to the next fastest eligible backup server.
+* 📦 **Native Pure-C++ Store ZIP Writer**:
+  * Multiple files or folders are automatically bundled into a standard UTF-8 `.zip` archive (Store method 0, zero CPU overhead, chunked 1 MB I/O, IEEE CRC32) instead of `ffsend`'s `.tar`.
+  * Temporary `.zip` is automatically deleted after upload or cancellation.
+* 📊 **Native Win32 Real-Time Progress Dialog**:
+  * Runs on a dedicated thread inside `explorer.exe` (never freezes Explorer).
+  * Displays transferred size, total size, percentage, speed, ETA, active server, country, and ping.
+  * Copies the share URL to the clipboard automatically and auto-closes on success.
+* ⚙️ **Configurable via Windhawk Settings UI**:
+  * `ffsendPath`, `menuText`, `customIconPath`, `downloadLimit`, `expiryDays`, `minUptimePercent`, `useGitHubDiscovery`, `autoCloseMs`.
 
 ---
 
 ## 📋 Prerequisites
 
-1. **Windows 10 / 11**
-2. **ffsend CLI**: Download `ffsend.exe` from the [official repository](https://github.com/timvisee/ffsend/releases) and place it in your `PATH` or `C:\bin\ffsend.exe`.
+1. **Windows 10 / 11 (x86-64)**
+2. **[Windhawk](https://windhawk.net/)**
+3. **ffsend CLI**: Download `ffsend.exe` from [timvisee/ffsend releases](https://github.com/timvisee/ffsend/releases) and place it in `C:\bin\ffsend.exe` (or configure `ffsendPath` in the mod settings).
 
 ---
 
-## 🚀 Installation & Setup
+## 🚀 Installation
 
-### 1. Build the Executable
-Run the included `build.bat` script or execute:
+1. Open **Windhawk** $\rightarrow$ **Create a new mod**.
+2. Paste the contents of [`ffsend-context-menu.wh.cpp`](ffsend-context-menu.wh.cpp).
+3. Click **Compile Mod** and **Enable**.
 
-```bat
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:"ffsend.ico" /out:"C:\bin\ffsend-gui.exe" /r:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll ffsend-gui.cs
-```
-
-This compiles a standalone `ffsend-gui.exe` (with the application icon embedded directly into the binary).
-
-### 2. Add to the Windows "Send to" Menu
-1. Press `Win + R`, type `shell:sendto`, and press `Enter`.
-2. Right-click inside the folder $\rightarrow$ **New** $\rightarrow$ **Shortcut**.
-3. Set the target location to:
-   ```
-   C:\bin\ffsend-gui.exe
-   ```
-4. Name the shortcut `Send (ffsend)`.
-
-*(Or configure it via PowerShell)*:
-```powershell
-$WshShell = New-Object -ComObject WScript.Shell
-$shortcut = $WshShell.CreateShortcut("$env:APPDATA\Microsoft\Windows\SendTo\Send (ffsend).lnk")
-$shortcut.TargetPath = "C:\bin\ffsend-gui.exe"
-$shortcut.WorkingDirectory = "C:\bin"
-$shortcut.IconLocation = "C:\bin\ffsend-gui.exe,0"
-$shortcut.Description = "Upload files via ffsend and copy link to clipboard"
-$shortcut.Save()
-```
-
----
-
-## 💡 Usage
-
-1. Select one or multiple files / folders in Windows Explorer.
-2. Right-click $\rightarrow$ **Send to** $\rightarrow$ **Send (ffsend)**.
-   *(On Windows 11, click "Show more options" or press `Shift + F10` if using the modern context menu)*.
-3. The app will:
-   * Discover and evaluate instances from GitHub `send-instances`.
-   * Check live uptime and filter out degraded servers.
-   * Verify file size compatibility.
-   * Pick the closest, lowest-latency European server.
-   * Bundle files into `.zip` (if multiple files/folders selected).
-   * Stream the upload with live progress, speed, and ETA.
-   * Automatically retry on a backup server if the primary fails.
-4. Once completed, the window confirms success and the link is already in your clipboard — just press **`Ctrl + V`** to paste and share!
+*(Alternatively, copy `ffsend-context-menu.wh.cpp` to `C:\ProgramData\Windhawk\ModsSource\local@ffsend-context-menu.wh.cpp` and compile from Windhawk.)*
 
 ---
 
@@ -94,12 +52,13 @@ $shortcut.Save()
 
 ```
 ffsend-sendto/
-├── ffsend-gui.cs        # Main C# source code with GUI, ping benchmark & GitHub status
-├── ffsend.ico           # Windows icon asset embedded during compilation
-├── ffsend.png           # Raw 64x64 PNG icon source
-├── build.bat            # Automated build script using csc.exe
-├── ffsend-sendto.cmd    # Lightweight headless CMD alternative
-└── README.md            # Documentation
+├── ffsend-context-menu.wh.cpp  # Full Windhawk C++ mod (v0.1.0)
+├── ffsend-gui.cs               # Legacy C# WinForms standalone GUI (from master branch)
+├── ffsend.ico                  # Icon asset
+├── ffsend.png                  # Source PNG icon
+├── build.bat                   # Legacy C# build script
+├── ffsend-sendto.cmd           # Legacy CMD helper
+└── README.md                   # Documentation
 ```
 
 ---
