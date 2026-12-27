@@ -1,9 +1,11 @@
 // ==WindhawkMod==
 // @id              ffsend-context-menu
 // @name            Context Menu: Send (ffsend)
-// @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, native Store ZIP bundling, and a real-time progress dialog.
+// @description     Adds "Send (ffsend)" directly inside the Explorer "Send to" ("Wyślij do") submenu with embedded cloud icon, live ping/uptime server selection from GitHub, pre-compression size check, .zip/.tar/.tar.gz/.7z archiving, dark mode, DPI scaling, and a real-time progress dialog.
 // @version         0.4.0
-// @author          Antigravity
+// @author          Jäkubix
+// @github          https://github.com/jakubix30
+// @homepage        https://github.com/jakubix30/ffsend-sendto
 // @include         explorer.exe
 // @architecture    x86-64
 // @compilerOptions -lshlwapi -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lwinhttp -lcomctl32 -luuid -ldwmapi -luxtheme
@@ -3318,6 +3320,7 @@ BOOL Wh_ModInit() {
         hStorage = LoadLibraryW(L"windows.storage.dll");
     }
     if (hStorage) {
+        // windows.storage.dll
         WindhawkUtils::SYMBOL_HOOK storageHooks[] = {
             {
                 {L"long __cdecl SHCreateDefaultContextMenu(struct DEFCONTEXTMENU const *,struct _GUID const &,void * *)"},
